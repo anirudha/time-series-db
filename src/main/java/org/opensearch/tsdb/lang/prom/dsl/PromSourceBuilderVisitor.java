@@ -18,10 +18,12 @@ import org.opensearch.tsdb.lang.prom.common.FunctionType;
 import org.opensearch.tsdb.lang.prom.common.GroupingModifier;
 import org.opensearch.tsdb.lang.prom.common.MatcherType;
 import org.opensearch.tsdb.lang.prom.promql.plan.nodes.AggregationPlanNode;
+import org.opensearch.tsdb.lang.prom.promql.plan.nodes.BinaryExprPlanNode;
 import org.opensearch.tsdb.lang.prom.promql.plan.nodes.FetchPlanNode;
 import org.opensearch.tsdb.lang.prom.promql.plan.nodes.FuncPlanNode;
 import org.opensearch.tsdb.lang.prom.promql.plan.nodes.PromPlanNode;
 import org.opensearch.tsdb.lang.prom.promql.plan.nodes.PromPlanVisitor;
+import org.opensearch.tsdb.lang.prom.promql.plan.nodes.ScalarPlanNode;
 import org.opensearch.tsdb.lang.m3.stage.AvgStage;
 import org.opensearch.tsdb.lang.m3.stage.CountStage;
 import org.opensearch.tsdb.lang.m3.stage.MaxStage;
@@ -229,6 +231,21 @@ public class PromSourceBuilderVisitor extends PromPlanVisitor<PromSourceBuilderV
     }
 
     @Override
+    public ComponentHolder visit(BinaryExprPlanNode node) {
+        throw new UnsupportedOperationException("Binary expressions are not yet supported in the DSL translator");
+    }
+
+    @Override
+    public ComponentHolder visit(ScalarPlanNode node) {
+        throw new UnsupportedOperationException("Scalar literals are not yet supported in the DSL translator");
+    }
+
+    @Override
+    public ComponentHolder visit(org.opensearch.tsdb.lang.prom.promql.plan.nodes.SubqueryPlanNode node) {
+        throw new UnsupportedOperationException("Subqueries are not yet supported in the DSL translator");
+    }
+
+    @Override
     public ComponentHolder visit(AggregationPlanNode node) {
         if (node.getChildren().size() != 1) {
             throw new IllegalStateException("Aggregation node must have exactly one child");
@@ -267,6 +284,9 @@ public class PromSourceBuilderVisitor extends PromPlanVisitor<PromSourceBuilderV
             case MIN -> groupByLabels.isEmpty() ? new MinStage() : new MinStage(groupByLabels);
             case MAX -> groupByLabels.isEmpty() ? new MaxStage() : new MaxStage(groupByLabels);
             case COUNT -> groupByLabels.isEmpty() ? new CountStage() : new CountStage(groupByLabels);
+            case STDDEV, STDVAR, TOPK, BOTTOMK, QUANTILE, COUNT_VALUES, GROUP -> throw new UnsupportedOperationException(
+                "Aggregation type " + type + " is not yet supported in the DSL translator"
+            );
         };
     }
 

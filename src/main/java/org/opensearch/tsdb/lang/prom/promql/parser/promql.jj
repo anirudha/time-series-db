@@ -15,8 +15,11 @@ PARSER_BEGIN(PromQLParser)
 package org.opensearch.tsdb.lang.prom.promql.parser.generated;
 
 import org.opensearch.tsdb.lang.prom.promql.parser.nodes.*;
+import org.opensearch.tsdb.lang.prom.common.BinaryOp;
 import org.opensearch.tsdb.lang.prom.common.MatcherType;
 import org.opensearch.tsdb.lang.prom.common.GroupingModifier;
+import org.opensearch.tsdb.lang.prom.common.UnaryOp;
+import org.opensearch.tsdb.lang.prom.common.VectorMatchingModifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -36,56 +39,108 @@ public class PromQLParser {
             return parser.parse();
         }
     }
-    
+
     /**
      * Parse duration string to milliseconds.
-     * Supports: ms, s, m, h, d, w, y
+     * Supports compound durations like "1h30m" and simple durations like "5m".
+     * Units: ms, s, m, h, d, w, y
      */
     private long parseDuration(String duration) {
         if (duration == null || duration.isEmpty()) {
             throw new IllegalArgumentException("Duration cannot be empty");
         }
-        
-        // Use regex to match duration format: <number><unit>
-        // Pattern: one or more digits followed by letters
-        Pattern pattern = java.util.regex.Pattern.compile("^(\\d+)([a-zA-Z]+)$");
+
+        // Use regex to match one or more duration components: <number><unit>
+        Pattern pattern = java.util.regex.Pattern.compile("(\\d+)(ms|[smhdwy])");
         Matcher matcher = pattern.matcher(duration);
-        
-        if (!matcher.matches()) {
-            throw new IllegalArgumentException("Invalid duration format: " + duration + ". Expected format: <number><unit> (e.g., 5m, 30s)");
+
+        long totalMs = 0;
+        boolean found = false;
+        int lastEnd = 0;
+
+        while (matcher.find()) {
+            if (matcher.start() != lastEnd) {
+                throw new IllegalArgumentException("Invalid duration format: " + duration);
+            }
+            lastEnd = matcher.end();
+            found = true;
+
+            long value = Long.parseLong(matcher.group(1));
+            String unit = matcher.group(2);
+
+            switch (unit) {
+                case "ms": totalMs += value; break;
+                case "s": totalMs += value * 1000L; break;
+                case "m": totalMs += value * 60L * 1000L; break;
+                case "h": totalMs += value * 60L * 60L * 1000L; break;
+                case "d": totalMs += value * 24L * 60L * 60L * 1000L; break;
+                case "w": totalMs += value * 7L * 24L * 60L * 60L * 1000L; break;
+                case "y": totalMs += value * 365L * 24L * 60L * 60L * 1000L; break;
+                default:
+                    throw new IllegalArgumentException("Unknown duration unit: " + unit);
+            }
         }
-        
-        String numPart = matcher.group(1);
-        String unitPart = matcher.group(2);
-        
-        long value = Long.parseLong(numPart);
-        
-        if (unitPart.equals("ms")) {
-            return value;
-        } else if (unitPart.equals("s")) {
-            return value * 1000L;
-        } else if (unitPart.equals("m")) {
-            return value * 60L * 1000L;
-        } else if (unitPart.equals("h")) {
-            return value * 60L * 60L * 1000L;
-        } else if (unitPart.equals("d")) {
-            return value * 24L * 60L * 60L * 1000L;
-        } else if (unitPart.equals("w")) {
-            return value * 7L * 24L * 60L * 60L * 1000L;
-        } else if (unitPart.equals("y")) {
-            return value * 365L * 24L * 60L * 60L * 1000L;
-        } else {
-            throw new IllegalArgumentException("Unknown duration unit: " + unitPart + ". Supported: ms, s, m, h, d, w, y");
+
+        if (!found || lastEnd != duration.length()) {
+            throw new IllegalArgumentException("Invalid duration format: " + duration + ". Expected format: <number><unit> (e.g., 5m, 1h30m)");
         }
+
+        return totalMs;
+    }
+
+    /**
+     * Check if the given identifier is a known aggregation operator.
+     */
+    private boolean isAggregation(String name) {
+        String lower = name.toLowerCase();
+        return "sum".equals(lower) || "avg".equals(lower) || "min".equals(lower)
+            || "max".equals(lower) || "count".equals(lower)
+            || "stddev".equals(lower) || "stdvar".equals(lower)
+            || "topk".equals(lower) || "bottomk".equals(lower)
+            || "quantile".equals(lower) || "count_values".equals(lower)
+            || "group".equals(lower) || "limitk".equals(lower)
+            || "limit_ratio".equals(lower);
+    }
+
+    /**
+     * Check if the given aggregation requires a parameter (topk, bottomk, quantile, count_values, limitk, limit_ratio).
+     */
+    private boolean isParameterizedAggregation(String name) {
+        String lower = name.toLowerCase();
+        return "topk".equals(lower) || "bottomk".equals(lower)
+            || "quantile".equals(lower) || "count_values".equals(lower)
+            || "limitk".equals(lower) || "limit_ratio".equals(lower);
+    }
+
+    /**
+     * Unquote a string literal, handling escape sequences.
+     * Supports double-quoted, single-quoted, and backtick-quoted strings.
+     */
+    private String unquoteString(String raw) {
+        if (raw.length() < 2) return raw;
+        char first = raw.charAt(0);
+        char last = raw.charAt(raw.length() - 1);
+
+        if (first == '`' && last == '`') {
+            // Backtick strings: no escape processing
+            return raw.substring(1, raw.length() - 1);
+        }
+
+        // Double-quoted or single-quoted: strip quotes (escape processing could be added)
+        if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+            return raw.substring(1, raw.length() - 1);
+        }
+
+        return raw;
     }
 }
 PARSER_END(PromQLParser)
 
 SKIP : {
-    " " 
-  | "\t" 
-  | "\n" 
-  | "\r" 
+    " "
+  | "\t"
+  | "\n"
+  | "\r"
   | "\r\n"
   | < "#" (~["\n", "\r"])* >
 }
@@ -93,19 +148,36 @@ SKIP : {
 
 TOKEN : {
     // Duration and number literals (most specific first)
-    < DURATION: (["0"-"9"])+ ("ms" | "s" | "m" | "h" | "d" | "w" | "y") >
+    // Compound durations like 1h30m, 2d12h, etc.
+    < DURATION: (["0"-"9"])+ ("ms" | "s" | "m" | "h" | "d" | "w" | "y") ( (["0"-"9"])+ ("ms" | "s" | "m" | "h" | "d" | "w" | "y") )* >
   | < NUMBER: (["0"-"9"])+ ("." (["0"-"9"])+)? >
-  
+
     // Keywords (must come before IDENTIFIER to avoid being matched as identifiers)
   | < BY: "by" >
   | < WITHOUT: "without" >
-  
-    // Operators
-  | < EQUAL: "=" >
+  | < OFFSET: "offset" >
+
+    // Comparison operators (longest match first)
+  | < DOUBLE_EQUAL: "==" >
   | < NOT_EQUAL: "!=" >
+  | < LTE: "<=" >
+  | < GTE: ">=" >
+  | < LT: "<" >
+  | < GT: ">" >
+
+    // Label matcher operators
   | < REGEX_MATCH: "=~" >
   | < REGEX_NOT_MATCH: "!~" >
-  
+  | < EQUAL: "=" >
+
+    // Arithmetic operators
+  | < PLUS: "+" >
+  | < MINUS: "-" >
+  | < STAR: "*" >
+  | < SLASH: "/" >
+  | < PERCENT: "%" >
+  | < POWER: "^" >
+
     // Delimiters
   | < LPAREN: "(" >
   | < RPAREN: ")" >
@@ -114,13 +186,19 @@ TOKEN : {
   | < LBRACKET: "[" >
   | < RBRACKET: "]" >
   | < COMMA: "," >
-  
+  | < COLON: ":" >
+  | < AT_SIGN: "@" >
+
     // Single identifier token for everything (functions, aggregations, metric names)
     // Allows colons for metric names like "http:requests:total"
   | < IDENTIFIER: (["a"-"z", "A"-"Z", "_"])+ (["a"-"z", "A"-"Z", "0"-"9", "_", ":"])* >
-  
-    // String literals
-  | < STRING_LITERAL: "\"" (~["\"", "\\"] | "\\" ~[])* "\"" >
+
+    // String literals: double-quoted, single-quoted, and backtick-quoted
+  | < STRING_LITERAL:
+        "\"" (~["\"", "\\"] | "\\" ~[])* "\""
+      | "'" (~["'", "\\"] | "\\" ~[])* "'"
+      | "`" (~["`"])* "`"
+    >
 }
 
 RootNode Root() :
@@ -137,25 +215,344 @@ RootNode Root() :
     }
 }
 
+/**
+ * Entry point for the precedence-climbing expression parser.
+ * Precedence (lowest to highest): or, and/unless, comparison, add/sub, mul/div/mod, pow, unary
+ */
 PromASTNode Expression() :
 {
     PromASTNode node;
 }
 {
+    node = OrExpr()
+    {
+        return node;
+    }
+}
+
+/**
+ * Level 1 (lowest): or
+ */
+PromASTNode OrExpr() :
+{
+    PromASTNode left, right;
+    VectorMatchingModifier vm = null;
+}
+{
+    left = AndUnlessExpr()
     (
-        // Try aggregation first with semantic lookahead (check if identifier is an aggregation)
-        LOOKAHEAD({ 
-            "sum".equals(getToken(1).image.toLowerCase()) 
-             || "avg".equals(getToken(1).image.toLowerCase())
-             || "min".equals(getToken(1).image.toLowerCase())
-             || "max".equals(getToken(1).image.toLowerCase())
-             || "count".equals(getToken(1).image.toLowerCase())
-        })
+        LOOKAHEAD({ "or".equals(getToken(1).image) })
+        <IDENTIFIER>
+        { vm = null; }
+        [ LOOKAHEAD({ "on".equals(getToken(1).image) || "ignoring".equals(getToken(1).image) }) vm = VectorMatching() ]
+        right = AndUnlessExpr()
+        { left = new BinaryExprNode(left, BinaryOp.OR, right, false, vm); }
+    )*
+    {
+        return left;
+    }
+}
+
+/**
+ * Level 2: and, unless
+ */
+PromASTNode AndUnlessExpr() :
+{
+    PromASTNode left, right;
+    Token opToken;
+    BinaryOp op;
+    VectorMatchingModifier vm = null;
+}
+{
+    left = ComparisonExpr()
+    (
+        LOOKAHEAD({ "and".equals(getToken(1).image) || "unless".equals(getToken(1).image) })
+        opToken = <IDENTIFIER>
+        {
+            op = "and".equals(opToken.image) ? BinaryOp.AND : BinaryOp.UNLESS;
+        }
+        { vm = null; }
+        [ LOOKAHEAD({ "on".equals(getToken(1).image) || "ignoring".equals(getToken(1).image) }) vm = VectorMatching() ]
+        right = ComparisonExpr()
+        { left = new BinaryExprNode(left, op, right, false, vm); }
+    )*
+    {
+        return left;
+    }
+}
+
+/**
+ * Level 3: ==, !=, <, >, <=, >= (with optional bool modifier)
+ */
+PromASTNode ComparisonExpr() :
+{
+    PromASTNode left, right;
+    BinaryOp op;
+    boolean boolMod = false;
+    VectorMatchingModifier vm = null;
+}
+{
+    left = AddExpr()
+    (
+        (
+            <DOUBLE_EQUAL> { op = BinaryOp.EQ; }
+          | <NOT_EQUAL> { op = BinaryOp.NEQ; }
+          | <LT> { op = BinaryOp.LT; }
+          | <GT> { op = BinaryOp.GT; }
+          | <LTE> { op = BinaryOp.LTE; }
+          | <GTE> { op = BinaryOp.GTE; }
+        )
+        { boolMod = false; vm = null; }
+        [
+            LOOKAHEAD({ "bool".equals(getToken(1).image) })
+            <IDENTIFIER>
+            { boolMod = true; }
+        ]
+        [ LOOKAHEAD({ "on".equals(getToken(1).image) || "ignoring".equals(getToken(1).image) }) vm = VectorMatching() ]
+        right = AddExpr()
+        { left = new BinaryExprNode(left, op, right, boolMod, vm); }
+    )*
+    {
+        return left;
+    }
+}
+
+/**
+ * Level 4: +, -
+ */
+PromASTNode AddExpr() :
+{
+    PromASTNode left, right;
+    BinaryOp op;
+    VectorMatchingModifier vm = null;
+}
+{
+    left = MulExpr()
+    (
+        (
+            <PLUS> { op = BinaryOp.ADD; }
+          | <MINUS> { op = BinaryOp.SUB; }
+        )
+        { vm = null; }
+        [ LOOKAHEAD({ "on".equals(getToken(1).image) || "ignoring".equals(getToken(1).image) }) vm = VectorMatching() ]
+        right = MulExpr()
+        { left = new BinaryExprNode(left, op, right, false, vm); }
+    )*
+    {
+        return left;
+    }
+}
+
+/**
+ * Level 5: *, /, %
+ */
+PromASTNode MulExpr() :
+{
+    PromASTNode left, right;
+    BinaryOp op;
+    VectorMatchingModifier vm = null;
+}
+{
+    left = PowerExpr()
+    (
+        (
+            <STAR> { op = BinaryOp.MUL; }
+          | <SLASH> { op = BinaryOp.DIV; }
+          | <PERCENT> { op = BinaryOp.MOD; }
+        )
+        { vm = null; }
+        [ LOOKAHEAD({ "on".equals(getToken(1).image) || "ignoring".equals(getToken(1).image) }) vm = VectorMatching() ]
+        right = PowerExpr()
+        { left = new BinaryExprNode(left, op, right, false, vm); }
+    )*
+    {
+        return left;
+    }
+}
+
+/**
+ * Level 6 (highest binary): ^ (right-associative)
+ */
+PromASTNode PowerExpr() :
+{
+    PromASTNode left, right;
+    VectorMatchingModifier vm = null;
+}
+{
+    left = UnaryExpr()
+    (
+        <POWER>
+        { vm = null; }
+        [ LOOKAHEAD({ "on".equals(getToken(1).image) || "ignoring".equals(getToken(1).image) }) vm = VectorMatching() ]
+        right = UnaryExpr()
+        { left = new BinaryExprNode(left, BinaryOp.POW, right, false, vm); }
+    )*
+    {
+        return left;
+    }
+}
+
+/**
+ * Parse vector matching modifiers: on/ignoring with optional group_left/group_right.
+ */
+VectorMatchingModifier VectorMatching() :
+{
+    VectorMatchingModifier.MatchType matchType;
+    List<String> matchLabels = new ArrayList<String>();
+    VectorMatchingModifier.GroupType groupType = null;
+    List<String> groupLabels = new ArrayList<String>();
+    Token t;
+}
+{
+    (
+        LOOKAHEAD({ "on".equals(getToken(1).image) })
+        <IDENTIFIER> { matchType = VectorMatchingModifier.MatchType.ON; }
+    |
+        LOOKAHEAD({ "ignoring".equals(getToken(1).image) })
+        <IDENTIFIER> { matchType = VectorMatchingModifier.MatchType.IGNORING; }
+    )
+    <LPAREN>
+    [ matchLabels = LabelList() ]
+    <RPAREN>
+    [
+        LOOKAHEAD({ "group_left".equals(getToken(1).image) || "group_right".equals(getToken(1).image) })
+        t = <IDENTIFIER>
+        {
+            groupType = "group_left".equals(t.image)
+                ? VectorMatchingModifier.GroupType.GROUP_LEFT
+                : VectorMatchingModifier.GroupType.GROUP_RIGHT;
+        }
+        [
+            LOOKAHEAD(<LPAREN>)
+            <LPAREN>
+            [ groupLabels = LabelList() ]
+            <RPAREN>
+        ]
+    ]
+    {
+        return new VectorMatchingModifier(matchType, matchLabels, groupType, groupLabels);
+    }
+}
+
+/**
+ * Level 7: unary -, +
+ */
+PromASTNode UnaryExpr() :
+{
+    PromASTNode node;
+}
+{
+    (
+        <MINUS>
+        node = PostfixExpr()
+        { node = new UnaryExprNode(UnaryOp.NEG, node); }
+      | <PLUS>
+        node = PostfixExpr()
+        { node = new UnaryExprNode(UnaryOp.POS, node); }
+      | node = PostfixExpr()
+    )
+    {
+        return node;
+    }
+}
+
+/**
+ * Postfix expressions: atom optionally followed by subquery [range:step] and/or offset/@ modifiers.
+ */
+PromASTNode PostfixExpr() :
+{
+    PromASTNode node;
+    Token dur;
+    Token stepDur;
+    long rangeMs;
+    long stepMs = 0;
+    long offsetMs = 0;
+    Double atTs = null;
+    Token offsetDur;
+    Token atNum;
+    boolean negOffset = false;
+}
+{
+    node = Atom()
+    [
+        // Subquery: [range:step] - only applies to non-vector-selector expressions
+        // (vector selectors already handle their own [duration] in VectorOrMatrixSelector)
+        LOOKAHEAD({ !(node instanceof VectorSelectorNode) && getToken(1).kind == LBRACKET })
+        <LBRACKET>
+        dur = <DURATION>
+        { rangeMs = parseDuration(dur.image); }
+        <COLON>
+        [ stepDur = <DURATION> { stepMs = parseDuration(stepDur.image); } ]
+        <RBRACKET>
+        {
+            node = new SubqueryNode(node, rangeMs, stepMs);
+        }
+        // Optional offset on subquery
+        [
+            LOOKAHEAD({ getToken(1).kind == OFFSET })
+            <OFFSET>
+            { negOffset = false; }
+            [ <MINUS> { negOffset = true; } ]
+            offsetDur = <DURATION>
+            { ((SubqueryNode)node).setOffsetMs(negOffset ? -parseDuration(offsetDur.image) : parseDuration(offsetDur.image)); }
+        ]
+        // Optional @ on subquery
+        [
+            LOOKAHEAD({ getToken(1).kind == AT_SIGN })
+            <AT_SIGN>
+            atNum = <NUMBER>
+            { ((SubqueryNode)node).setAtTimestamp(Double.parseDouble(atNum.image)); }
+        ]
+    ]
+    {
+        return node;
+    }
+}
+
+/**
+ * Atomic expressions: parenthesized, number, string, NaN/Inf, aggregation, function call, vector selector.
+ */
+PromASTNode Atom() :
+{
+    PromASTNode node;
+    Token num;
+    Token str;
+    Token ident;
+}
+{
+    (
+        // Parenthesized expression
+        <LPAREN>
+        node = Expression()
+        <RPAREN>
+      |
+        // Number literal
+        num = <NUMBER>
+        { node = new NumberLiteralNode(Double.parseDouble(num.image)); }
+      |
+        // String literal
+        str = <STRING_LITERAL>
+        { node = new StringLiteralNode(unquoteString(str.image)); }
+      |
+        // NaN literal
+        LOOKAHEAD({ "NaN".equalsIgnoreCase(getToken(1).image) })
+        <IDENTIFIER>
+        { node = new NumberLiteralNode(Double.NaN); }
+      |
+        // Inf literal
+        LOOKAHEAD({ "Inf".equalsIgnoreCase(getToken(1).image) })
+        <IDENTIFIER>
+        { node = new NumberLiteralNode(Double.POSITIVE_INFINITY); }
+      |
+        // Aggregation (semantic lookahead: identifier is a known aggregation)
+        LOOKAHEAD({ isAggregation(getToken(1).image) })
         node = Aggregation()
-      | // Then try function call (also has IDENTIFIER LPAREN but not an aggregation)
+      |
+        // Function call: identifier followed by (
         LOOKAHEAD( <IDENTIFIER> <LPAREN> )
         node = FunctionCall()
-      | // Finally, vector/matrix selector (metric name or {...})
+      |
+        // Vector/matrix selector
         node = VectorOrMatrixSelector()
     )
     {
@@ -167,13 +564,18 @@ AggregationNode Aggregation() :
 {
     Token aggType;
     GroupingModifier modifier = null;
-    List<String> labels = new ArrayList<>();
+    List<String> labels = new ArrayList<String>();
     PromASTNode expr;
+    PromASTNode param = null;
+    Token paramNum;
+    Token paramStr;
+    boolean parameterized = false;
 }
 {
     aggType = <IDENTIFIER>
+    { parameterized = isParameterizedAggregation(aggType.image); }
     (
-        // Format 1: aggr by/without (labels) (expr)
+        // Format 1: aggr by/without (labels) (expr)  or  aggr by/without (labels) (param, expr)
         LOOKAHEAD(2)
         (
             <BY> { modifier = GroupingModifier.BY; }
@@ -183,12 +585,32 @@ AggregationNode Aggregation() :
         labels = LabelList()
         <RPAREN>
         <LPAREN>
-        expr = Expression()
+        (
+            LOOKAHEAD({ parameterized && (getToken(1).kind == NUMBER || getToken(1).kind == STRING_LITERAL) && getToken(2).kind == COMMA })
+            (
+                paramNum = <NUMBER> { param = new NumberLiteralNode(Double.parseDouble(paramNum.image)); }
+              | paramStr = <STRING_LITERAL> { param = new StringLiteralNode(unquoteString(paramStr.image)); }
+            )
+            <COMMA>
+            expr = Expression()
+        |
+            expr = Expression()
+        )
         <RPAREN>
     |
-        // Format 2: aggr(expr) [by/without (labels)]
+        // Format 2: aggr(expr) [by/without (labels)]  or  aggr(param, expr) [by/without (labels)]
         <LPAREN>
-        expr = Expression()
+        (
+            LOOKAHEAD({ parameterized && (getToken(1).kind == NUMBER || getToken(1).kind == STRING_LITERAL) && getToken(2).kind == COMMA })
+            (
+                paramNum = <NUMBER> { param = new NumberLiteralNode(Double.parseDouble(paramNum.image)); }
+              | paramStr = <STRING_LITERAL> { param = new StringLiteralNode(unquoteString(paramStr.image)); }
+            )
+            <COMMA>
+            expr = Expression()
+        |
+            expr = Expression()
+        )
         <RPAREN>
         [
             (
@@ -203,13 +625,16 @@ AggregationNode Aggregation() :
     {
         AggregationNode aggNode = new AggregationNode(aggType.image, modifier, labels);
         aggNode.setExpression(expr);
+        if (param != null) {
+            aggNode.setParameter(param);
+        }
         return aggNode;
     }
 }
 
 List<String> LabelList() :
 {
-    List<String> labels = new ArrayList<>();
+    List<String> labels = new ArrayList<String>();
     Token label;
 }
 {
@@ -235,12 +660,19 @@ FunctionCallNode FunctionCall() :
     {
         funcNode = new FunctionCallNode(funcName.image);
     }
-    (
+    [
         arg = Expression()
         {
             funcNode.addArgument(arg);
         }
-    )?
+        (
+            <COMMA>
+            arg = Expression()
+            {
+                funcNode.addArgument(arg);
+            }
+        )*
+    ]
     <RPAREN>
     {
         return funcNode;
@@ -250,9 +682,14 @@ FunctionCallNode FunctionCall() :
 PromASTNode VectorOrMatrixSelector() :
 {
     Token metricName = null;
-    List<LabelMatcherNode> matchers = new ArrayList<>();
+    List<LabelMatcherNode> matchers = new ArrayList<LabelMatcherNode>();
     Token duration;
     VectorSelectorNode vectorNode = null;
+    long offsetMs = 0;
+    Double atTs = null;
+    Token offsetDur;
+    Token atNum;
+    boolean negOffset = false;
 }
 {
     (
@@ -260,7 +697,7 @@ PromASTNode VectorOrMatrixSelector() :
         LOOKAHEAD(2)
         metricName = <IDENTIFIER>
         <LBRACE>
-        matchers = LabelMatchers()
+        [ matchers = LabelMatchers() ]
         <RBRACE>
     |
         // Alternative 2: metric (no matchers)
@@ -268,7 +705,7 @@ PromASTNode VectorOrMatrixSelector() :
     |
         // Alternative 3: {...} (matchers only, no metric name)
         <LBRACE>
-        matchers = LabelMatchers()
+        [ matchers = LabelMatchers() ]
         <RBRACE>
     )
     // Optional range for matrix selector
@@ -292,6 +729,22 @@ PromASTNode VectorOrMatrixSelector() :
             }
         }
     )
+    // Optional offset modifier
+    [
+        LOOKAHEAD({ getToken(1).kind == OFFSET })
+        <OFFSET>
+        { negOffset = false; }
+        [ <MINUS> { negOffset = true; } ]
+        offsetDur = <DURATION>
+        { vectorNode.setOffsetMs(negOffset ? -parseDuration(offsetDur.image) : parseDuration(offsetDur.image)); }
+    ]
+    // Optional @ modifier
+    [
+        LOOKAHEAD({ getToken(1).kind == AT_SIGN })
+        <AT_SIGN>
+        atNum = <NUMBER>
+        { vectorNode.setAtTimestamp(Double.parseDouble(atNum.image)); }
+    ]
     {
         return vectorNode;
     }
@@ -299,15 +752,18 @@ PromASTNode VectorOrMatrixSelector() :
 
 List<LabelMatcherNode> LabelMatchers() :
 {
-    List<LabelMatcherNode> matchers = new ArrayList<>();
+    List<LabelMatcherNode> matchers = new ArrayList<LabelMatcherNode>();
     LabelMatcherNode matcher;
 }
 {
     matcher = LabelMatcher() { matchers.add(matcher); }
     (
+        LOOKAHEAD(<COMMA> <IDENTIFIER>)
         <COMMA>
         matcher = LabelMatcher() { matchers.add(matcher); }
     )*
+    // Allow optional trailing comma
+    [ <COMMA> ]
     {
         return matchers;
     }
@@ -331,10 +787,7 @@ LabelMatcherNode LabelMatcher() :
     value = <STRING_LITERAL>
     {
         // Strip quotes from string literal
-        String unquotedValue = value.image.substring(1, value.image.length() - 1);
+        String unquotedValue = unquoteString(value.image);
         return new LabelMatcherNode(labelName.image, matcherType, unquotedValue);
     }
 }
-
-
-

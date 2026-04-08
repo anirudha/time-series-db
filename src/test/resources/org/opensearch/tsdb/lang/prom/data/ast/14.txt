@@ -1,0 +1,5 @@
+RootNode
+  FunctionCallNode
+    NumberLiteralNode[0.9]
+    FunctionCallNode
+      RangeVectorSelectorNode

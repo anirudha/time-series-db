@@ -53,4 +53,39 @@ public interface PromASTVisitor<T> {
      * @return the result of visiting this node
      */
     T visit(LabelMatcherNode node);
+
+    /**
+     * Visits a binary expression node.
+     * @param node the binary expression node to visit
+     * @return the result of visiting this node
+     */
+    T visit(BinaryExprNode node);
+
+    /**
+     * Visits a unary expression node.
+     * @param node the unary expression node to visit
+     * @return the result of visiting this node
+     */
+    T visit(UnaryExprNode node);
+
+    /**
+     * Visits a number literal node.
+     * @param node the number literal node to visit
+     * @return the result of visiting this node
+     */
+    T visit(NumberLiteralNode node);
+
+    /**
+     * Visits a string literal node.
+     * @param node the string literal node to visit
+     * @return the result of visiting this node
+     */
+    T visit(StringLiteralNode node);
+
+    /**
+     * Visits a subquery node.
+     * @param node the subquery node to visit
+     * @return the result of visiting this node
+     */
+    T visit(SubqueryNode node);
 }

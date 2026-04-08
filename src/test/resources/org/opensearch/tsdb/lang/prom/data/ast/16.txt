@@ -1,0 +1,4 @@
+RootNode
+  BinaryExprNode[/ on(job)]
+    InstantVectorSelectorNode
+    InstantVectorSelectorNode

@@ -41,4 +41,25 @@ public abstract class PromPlanVisitor<T> {
      * @return the result of visiting
      */
     public abstract T visit(AggregationPlanNode node);
+
+    /**
+     * Visits a binary expression plan node.
+     * @param node the binary expression node
+     * @return the result of visiting
+     */
+    public abstract T visit(BinaryExprPlanNode node);
+
+    /**
+     * Visits a scalar plan node.
+     * @param node the scalar node
+     * @return the result of visiting
+     */
+    public abstract T visit(ScalarPlanNode node);
+
+    /**
+     * Visits a subquery plan node.
+     * @param node the subquery node
+     * @return the result of visiting
+     */
+    public abstract T visit(SubqueryPlanNode node);
 }

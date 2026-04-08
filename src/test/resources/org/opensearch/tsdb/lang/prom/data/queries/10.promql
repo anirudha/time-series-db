@@ -1,0 +1,1 @@
+(rate(http_requests_total[5m]) + rate(node_cpu_seconds_total[5m])) * 100

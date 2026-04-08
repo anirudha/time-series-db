@@ -1,0 +1,5 @@
+RootNode
+  FunctionCallNode
+    SubqueryNode[range=1800000ms,step=60000ms]
+      FunctionCallNode
+        RangeVectorSelectorNode

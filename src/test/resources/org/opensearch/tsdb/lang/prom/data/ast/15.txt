@@ -1,0 +1,5 @@
+RootNode
+  FunctionCallNode
+    InstantVectorSelectorNode
+    NumberLiteralNode[0.0]
+    NumberLiteralNode[100.0]

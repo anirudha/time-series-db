@@ -9,7 +9,9 @@ package org.opensearch.tsdb.lang.prom.promql.plan.nodes;
 
 import org.opensearch.tsdb.lang.prom.common.MatcherType;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -17,14 +19,18 @@ import java.util.Map;
  */
 public class FetchPlanNode extends PromPlanNode {
     private final String metricName;
-    private final Map<String, LabelMatcherInfo> labelMatchers;
+    private final List<LabelMatcherInfo> labelMatcherList;
     private final Long rangeMs;  // null for instant vector, non-null for range vector
+    private long offsetMs;       // offset in milliseconds (0 means no offset)
+    private Double atTimestamp;   // @ timestamp in seconds (null means no @ modifier)
 
     public FetchPlanNode(int id, String metricName, Long rangeMs) {
         super(id);
         this.metricName = metricName;
         this.rangeMs = rangeMs;
-        this.labelMatchers = new LinkedHashMap<>();
+        this.labelMatcherList = new ArrayList<>();
+        this.offsetMs = 0;
+        this.atTimestamp = null;
     }
 
     public String getMetricName() {
@@ -40,11 +46,41 @@ public class FetchPlanNode extends PromPlanNode {
     }
 
     public void addLabelMatcher(String labelName, MatcherType matcherType, String value) {
-        labelMatchers.put(labelName, new LabelMatcherInfo(labelName, matcherType, value));
+        labelMatcherList.add(new LabelMatcherInfo(labelName, matcherType, value));
     }
 
+    /**
+     * Returns label matchers as a map (legacy, uses last matcher per label).
+     */
     public Map<String, LabelMatcherInfo> getLabelMatchers() {
-        return labelMatchers;
+        Map<String, LabelMatcherInfo> map = new LinkedHashMap<>();
+        for (LabelMatcherInfo m : labelMatcherList) {
+            map.put(m.getLabelName(), m);
+        }
+        return map;
+    }
+
+    /**
+     * Returns all label matchers as a list (supports multiple matchers per label).
+     */
+    public List<LabelMatcherInfo> getLabelMatcherList() {
+        return labelMatcherList;
+    }
+
+    public long getOffsetMs() {
+        return offsetMs;
+    }
+
+    public void setOffsetMs(long offsetMs) {
+        this.offsetMs = offsetMs;
+    }
+
+    public Double getAtTimestamp() {
+        return atTimestamp;
+    }
+
+    public void setAtTimestamp(Double atTimestamp) {
+        this.atTimestamp = atTimestamp;
     }
 
     @Override

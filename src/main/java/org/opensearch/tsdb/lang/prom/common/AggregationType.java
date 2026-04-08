@@ -17,7 +17,14 @@ public enum AggregationType {
     AVG,
     MIN,
     MAX,
-    COUNT;
+    COUNT,
+    STDDEV,
+    STDVAR,
+    TOPK,
+    BOTTOMK,
+    QUANTILE,
+    COUNT_VALUES,
+    GROUP;
 
     /**
      * Parse aggregation type from string.

@@ -1,0 +1,4 @@
+RootNode
+  BinaryExprNode[>]
+    InstantVectorSelectorNode
+    NumberLiteralNode[100.0]

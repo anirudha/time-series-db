@@ -1,0 +1,6 @@
+RootNode
+  BinaryExprNode[+]
+    FunctionCallNode
+      RangeVectorSelectorNode
+    FunctionCallNode
+      RangeVectorSelectorNode

@@ -25,15 +25,21 @@ import org.opensearch.telemetry.metrics.tags.Tags;
 import org.opensearch.transport.client.node.NodeClient;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.opensearch.tsdb.core.utils.Constants;
 import org.opensearch.tsdb.lang.prom.dsl.PromOSTranslator;
+import org.opensearch.tsdb.lang.prom.engine.EvalParams;
+import org.opensearch.tsdb.lang.prom.engine.OpenSearchStorageAdapter;
+import org.opensearch.tsdb.lang.prom.engine.PromQLEngine;
+import org.opensearch.tsdb.lang.prom.engine.PromQLResult;
+import org.opensearch.tsdb.lang.prom.promql.plan.nodes.PromPlanNode;
 import org.opensearch.tsdb.metrics.TSDBMetrics;
 import org.opensearch.tsdb.metrics.TSDBMetricsConstants;
-import org.opensearch.tsdb.query.utils.AggregationNameExtractor;
+import org.opensearch.tsdb.query.aggregator.TimeSeries;
+import org.opensearch.tsdb.query.utils.TimeSeriesOutputMapper;
 
 import java.io.IOException;
-import java.util.List;
 
 import static org.opensearch.rest.RestRequest.Method.GET;
 import static org.opensearch.rest.RestRequest.Method.POST;
@@ -207,47 +213,60 @@ public class RestPromQLAction extends BaseTSDBAction {
                 };
             }
 
-            // Translate PromQL to OpenSearch DSL
             try {
-                tags.put("reached_step", "translate_query");
-                final SearchSourceBuilder searchSourceBuilder = translateQuery(params);
-
-                // Handle explain mode
+                // Handle explain mode: use DSL translation path
                 if (params.explain) {
+                    tags.put("reached_step", "translate_query");
+                    final SearchSourceBuilder searchSourceBuilder = translateQuery(params);
                     tags.put("reached_step", "explain");
                     return buildExplainResponse(params.query, searchSourceBuilder);
                 }
 
-                // Build and execute search request
-                tags.put("reached_step", "build_search_request");
-                final SearchRequest searchRequest = buildSearchRequest(params, searchSourceBuilder);
-                final String finalAggName = AggregationNameExtractor.getFinalAggregationName(searchSourceBuilder);
+                // Engine path: parse → plan → evaluate in Java
+                tags.put("reached_step", "engine_parse");
+                final PromPlanNode planRoot = PromOSTranslator.parseToPlan(params.query);
 
-                tags.put("reached_step", "search");
-                return channel -> client.search(
-                    searchRequest,
-                    new PromMatrixResponseListener(
-                        channel,
-                        finalAggName,
-                        params.profile,
-                        params.includeMetadata,
-                        params.includeExecStats,
-                        params.includeDataSource,
-                        false,
-                        new PromMatrixResponseListener.QueryMetrics(
-                            METRICS.executionLatency,
-                            METRICS.collectPhaseLatencyMax,
-                            METRICS.reducePhaseLatencyMax,
-                            METRICS.postCollectionPhaseLatencyMax,
-                            METRICS.collectPhaseCpuTimeMs,
-                            METRICS.reducePhaseCpuTimeMs,
-                            METRICS.shardLatencyMax
-                        )
-                    )
+                tags.put("reached_step", "engine_evaluate");
+                final EvalParams evalParams = new EvalParams(
+                    params.startMs,
+                    params.endMs,
+                    params.stepMs,
+                    params.lookbackDeltaMs,
+                    params.isInstantQuery
                 );
+                final OpenSearchStorageAdapter storage = new OpenSearchStorageAdapter(client, params.indices, params.stepMs);
+                final PromQLEngine engine = new PromQLEngine(storage, evalParams);
+                final PromQLResult result = engine.evaluate(planRoot);
+
+                tags.put("reached_step", "engine_format");
+                return channel -> {
+                    XContentBuilder response = channel.newBuilder();
+                    response.startObject();
+                    response.field("status", "success");
+                    response.startObject("data");
+
+                    if (result.isScalar()) {
+                        response.field("resultType", "scalar");
+                        response.startArray("result");
+                        response.value(result.getScalarTimestamp() / 1000.0);
+                        response.value(TimeSeriesOutputMapper.formatPrometheusValue(result.getScalarValue()));
+                        response.endArray();
+                    } else {
+                        String resultType = result.getResultType() == PromQLResult.ResultType.MATRIX ? "matrix" : "vector";
+                        response.field("resultType", resultType);
+                        List<Map<String, Object>> seriesOutput = new java.util.ArrayList<>();
+                        for (TimeSeries ts : result.getSeries()) {
+                            seriesOutput.add(TimeSeriesOutputMapper.transformToPromMatrix(ts, params.includeMetadata, false));
+                        }
+                        response.field("result", seriesOutput);
+                    }
+
+                    response.endObject(); // data
+                    response.endObject();
+                    channel.sendResponse(new BytesRestResponse(RestStatus.OK, response));
+                };
 
             } catch (UnsupportedOperationException e) {
-                // UnsupportedOperationException indicates a known PromQL function that's not yet implemented
                 String stepReached = tags.getOrDefault("reached_step", "unknown");
                 tags.put("reached_step", "error__" + stepReached);
                 tags.put("error_type", "unimplemented_function");
@@ -259,7 +278,6 @@ public class RestPromQLAction extends BaseTSDBAction {
                     channel.sendResponse(new BytesRestResponse(RestStatus.NOT_IMPLEMENTED, response));
                 };
             } catch (Exception e) {
-                // All other errors return BAD_REQUEST
                 String stepReached = tags.getOrDefault("reached_step", "unknown");
                 tags.put("reached_step", "error__" + stepReached);
                 return channel -> {

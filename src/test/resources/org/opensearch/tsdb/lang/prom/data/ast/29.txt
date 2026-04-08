@@ -1,0 +1,4 @@
+RootNode
+  AggregationNode[param=NumberLiteralNode[3.0]]
+    FunctionCallNode
+      RangeVectorSelectorNode
