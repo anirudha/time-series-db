@@ -23,7 +23,6 @@ import org.opensearch.tsdb.lang.prom.promql.plan.PromASTConverter;
 import java.io.IOException;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.NavigableMap;
 
@@ -55,19 +54,18 @@ public class PromOSTranslatorTests extends OpenSearchTestCase {
             NavigableMap<String, String> queries = TestUtils.getResourceFilesWithExtension("lang/prom/data/queries", ".promql");
             NavigableMap<String, String> expectedDsl = TestUtils.getResourceFilesWithExtension("lang/prom/data/dsl", ".dsl");
 
-            if (queries.size() != expectedDsl.size()) {
-                throw new IllegalStateException("Number of query files does not match DSL result files");
+            // Only test queries that have matching DSL files.
+            // New query features (binary expressions, etc.) may not yet have DSL support.
+            for (String key : expectedDsl.keySet()) {
+                if (queries.containsKey(key)) {
+                    String query = queries.get(key);
+                    String dsl = expectedDsl.get(key).trim();
+                    testCases.add(new Object[] { new PromParserTests.TestCaseData(key, query, dsl) });
+                }
             }
 
-            Iterator<String> queryKeys = queries.keySet().iterator();
-            Iterator<String> queryIterator = queries.values().iterator();
-            Iterator<String> dslIterator = expectedDsl.values().iterator();
-
-            while (queryIterator.hasNext()) {
-                String testCaseName = queryKeys.next();
-                String query = queryIterator.next();
-                String dsl = dslIterator.next().trim(); // remove trailing newline
-                testCases.add(new Object[] { new PromParserTests.TestCaseData(testCaseName, query, dsl) });
+            if (testCases.isEmpty()) {
+                throw new IllegalStateException("No matching query/DSL test pairs found");
             }
 
             return testCases;

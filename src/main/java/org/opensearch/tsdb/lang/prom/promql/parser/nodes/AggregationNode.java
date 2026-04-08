@@ -33,6 +33,12 @@ public class AggregationNode extends PromASTNode {
     private final List<String> groupingLabels;
 
     /**
+     * Optional parameter for parameterized aggregations (e.g., topk(5, ...), quantile(0.9, ...)).
+     * For numeric parameters, this is a NumberLiteralNode. For string parameters (count_values), a StringLiteralNode.
+     */
+    private PromASTNode parameter;
+
+    /**
      * Constructor for AggregationNode.
      * @param aggregationType the aggregation function name (e.g., "sum", "avg")
      * @param groupingModifier the grouping modifier (BY, WITHOUT, or null for no grouping)
@@ -43,6 +49,7 @@ public class AggregationNode extends PromASTNode {
         this.aggregationType = aggregationType;
         this.groupingModifier = groupingModifier;
         this.groupingLabels = groupingLabels != null ? groupingLabels : new ArrayList<>();
+        this.parameter = null;
     }
 
     /**
@@ -83,6 +90,22 @@ public class AggregationNode extends PromASTNode {
      */
     public PromASTNode getExpression() {
         return children.isEmpty() ? null : children.getFirst();
+    }
+
+    /**
+     * Sets the optional parameter for parameterized aggregations.
+     * @param parameter the parameter node (NumberLiteralNode or StringLiteralNode)
+     */
+    public void setParameter(PromASTNode parameter) {
+        this.parameter = parameter;
+    }
+
+    /**
+     * Gets the optional parameter.
+     * @return the parameter node, or null if not parameterized
+     */
+    public PromASTNode getParameter() {
+        return parameter;
     }
 
     @Override

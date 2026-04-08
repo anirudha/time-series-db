@@ -91,6 +91,7 @@ public interface Sample {
             case SUM_COUNT_SAMPLE -> SumCountSample.readFrom(in, timestamp);
             case MIN_MAX_SAMPLE -> MinMaxSample.readFrom(in, timestamp);
             case MULTI_VALUE_SAMPLE -> MultiValueSample.readFrom(in, timestamp);
+            case HISTOGRAM_SAMPLE -> HistogramSample.readFrom(in, timestamp);
         };
     }
 }

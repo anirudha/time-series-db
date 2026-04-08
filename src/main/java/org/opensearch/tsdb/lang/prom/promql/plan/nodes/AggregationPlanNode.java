@@ -20,6 +20,8 @@ public class AggregationPlanNode extends PromPlanNode {
     private final AggregationType aggregationType;
     private final GroupingModifier groupingModifier;  // null if no grouping
     private final List<String> groupingLabels;
+    private Double numericParameter;   // for topk, bottomk, quantile, limitk, limit_ratio
+    private String stringParameter;    // for count_values
 
     public AggregationPlanNode(int id, AggregationType aggregationType, GroupingModifier groupingModifier, List<String> groupingLabels) {
         super(id);
@@ -38,6 +40,22 @@ public class AggregationPlanNode extends PromPlanNode {
 
     public List<String> getGroupingLabels() {
         return groupingLabels;
+    }
+
+    public Double getNumericParameter() {
+        return numericParameter;
+    }
+
+    public void setNumericParameter(Double numericParameter) {
+        this.numericParameter = numericParameter;
+    }
+
+    public String getStringParameter() {
+        return stringParameter;
+    }
+
+    public void setStringParameter(String stringParameter) {
+        this.stringParameter = stringParameter;
     }
 
     @Override

@@ -25,7 +25,9 @@ public enum SampleType implements Writeable {
     /** Multi-value sample type for efficient percentile calculations */
     MULTI_VALUE_SAMPLE((byte) 2),
     /** Min-max sample type for range calculations */
-    MIN_MAX_SAMPLE((byte) 3);
+    MIN_MAX_SAMPLE((byte) 3),
+    /** Native histogram sample type */
+    HISTOGRAM_SAMPLE((byte) 4);
 
     private final byte id;
 

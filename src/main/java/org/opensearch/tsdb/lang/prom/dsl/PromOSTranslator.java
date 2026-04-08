@@ -34,6 +34,27 @@ public class PromOSTranslator {
     private PromOSTranslator() {}
 
     /**
+     * Parses a PromQL query and converts it to a logical plan tree.
+     * This is used by the PromQL engine which evaluates the plan directly
+     * instead of translating to OpenSearch DSL.
+     *
+     * @param query the PromQL query string
+     * @return the root plan node
+     * @throws RuntimeException if parsing fails
+     */
+    public static PromPlanNode parseToPlan(String query) {
+        try {
+            RootNode astRoot = PromQLParser.parse(query);
+            PromASTConverter astConverter = new PromASTConverter();
+            return astConverter.buildPlan(astRoot);
+        } catch (ParseException e) {
+            throw new RuntimeException("Failed to parse PromQL query: " + e.getMessage(), e);
+        } catch (Throwable t) {
+            throw new RuntimeException("Failed to parse PromQL query", t);
+        }
+    }
+
+    /**
      * Translates a PromQL query string to OpenSearch SearchSourceBuilder.
      *
      * @param query The PromQL query string

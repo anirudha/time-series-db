@@ -1,0 +1,4 @@
+RootNode
+  BinaryExprNode[/ ignoring(instance) group_left]
+    InstantVectorSelectorNode
+    InstantVectorSelectorNode

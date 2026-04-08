@@ -1,0 +1,3 @@
+RootNode
+  UnaryExprNode[-]
+    InstantVectorSelectorNode

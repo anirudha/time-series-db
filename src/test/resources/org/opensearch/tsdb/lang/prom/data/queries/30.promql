@@ -1,0 +1,1 @@
+group by (job) (http_requests_total)
