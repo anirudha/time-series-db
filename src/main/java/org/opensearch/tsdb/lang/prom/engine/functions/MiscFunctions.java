@@ -9,6 +9,7 @@ package org.opensearch.tsdb.lang.prom.engine.functions;
 
 import org.opensearch.tsdb.core.model.ByteLabels;
 import org.opensearch.tsdb.core.model.FloatSample;
+import org.opensearch.tsdb.core.model.HistogramSample;
 import org.opensearch.tsdb.core.model.Labels;
 import org.opensearch.tsdb.core.model.Sample;
 import org.opensearch.tsdb.core.model.SampleList;
@@ -119,11 +120,27 @@ public class MiscFunctions {
         return rangeFunc(children, childNodes, params, windowSamples -> {
             int count = 0;
             for (int i = 1; i < windowSamples.size(); i++) {
-                double prev = windowSamples.get(i - 1).getValue();
-                double curr = windowSamples.get(i).getValue();
-                // In Prometheus, NaN != NaN counts as a change
-                if (Double.isNaN(prev) != Double.isNaN(curr) || (!Double.isNaN(prev) && prev != curr)) {
+                Sample prevSample = windowSamples.get(i - 1);
+                Sample currSample = windowSamples.get(i);
+                boolean prevIsHist = prevSample instanceof HistogramSample;
+                boolean currIsHist = currSample instanceof HistogramSample;
+
+                if (prevIsHist != currIsHist) {
+                    // Transition between float and histogram counts as a change
                     count++;
+                } else if (currIsHist) {
+                    // Both are histograms: compare content (ignoring timestamp)
+                    if (!((HistogramSample) currSample).contentEquals((HistogramSample) prevSample)) {
+                        count++;
+                    }
+                } else {
+                    // Both are floats
+                    double prev = prevSample.getValue();
+                    double curr = currSample.getValue();
+                    // In Prometheus, NaN != NaN counts as a change
+                    if (Double.isNaN(prev) != Double.isNaN(curr) || (!Double.isNaN(prev) && prev != curr)) {
+                        count++;
+                    }
                 }
             }
             return (double) count;
@@ -161,11 +178,70 @@ public class MiscFunctions {
                 long rangeStart = effectiveEval - rangeMs;
                 long rangeEnd = effectiveEval;
                 List<Sample> windowSamples = RateFunctions.getSamplesInWindow(ts.getSamples(), rangeStart, rangeEnd);
-
                 if (windowSamples.size() < 2) continue;
 
                 Sample firstSample = windowSamples.getFirst();
                 Sample lastSample = windowSamples.getLast();
+
+                // Handle histogram delta
+                if (lastSample instanceof HistogramSample lastH && firstSample instanceof HistogramSample firstH) {
+                    HistogramSample diff = lastH.subtract(firstH);
+
+                    // Apply Prometheus extrapolation to histogram
+                    double durationToStart = (firstSample.getTimestamp() - rangeStart) / 1000.0;
+                    double durationToEnd = (rangeEnd - lastSample.getTimestamp()) / 1000.0;
+                    double sampledInterval = (lastSample.getTimestamp() - firstSample.getTimestamp()) / 1000.0;
+                    if (sampledInterval == 0) continue;
+
+                    // Count only histogram samples for interval calculation
+                    int histCount = 0;
+                    for (Sample s : windowSamples) {
+                        if (s instanceof HistogramSample) histCount++;
+                    }
+                    if (histCount < 2) continue;
+
+                    double averageDurationBetweenSamples = sampledInterval / (histCount - 1);
+                    double extrapolationThreshold = averageDurationBetweenSamples * 1.1;
+                    double extrapolateToInterval = sampledInterval;
+
+                    if (durationToStart < extrapolationThreshold) {
+                        extrapolateToInterval += durationToStart;
+                    } else {
+                        extrapolateToInterval += averageDurationBetweenSamples / 2;
+                    }
+
+                    if (durationToEnd < extrapolationThreshold) {
+                        extrapolateToInterval += durationToEnd;
+                    } else {
+                        extrapolateToInterval += averageDurationBetweenSamples / 2;
+                    }
+
+                    double factor = extrapolateToInterval / sampledInterval;
+                    HistogramSample extrapolated = diff.multiply(factor);
+
+                    resultSamples.add(
+                        new HistogramSample(
+                            evalTime,
+                            extrapolated.getSchema(),
+                            extrapolated.getSum(),
+                            extrapolated.getCount(),
+                            extrapolated.getZeroCount(),
+                            extrapolated.getZeroThreshold(),
+                            extrapolated.getPositiveSpans(),
+                            extrapolated.getPositiveBuckets(),
+                            extrapolated.getNegativeSpans(),
+                            extrapolated.getNegativeBuckets(),
+                            extrapolated.getCustomValues(),
+                            extrapolated.getCounterResetHint()
+                        )
+                    );
+                    continue;
+                }
+
+                // Mixed float/histogram: skip (Prometheus produces empty for mixed input)
+                if (lastSample instanceof HistogramSample || firstSample instanceof HistogramSample) {
+                    continue;
+                }
 
                 double resultValue = lastSample.getValue() - firstSample.getValue();
 
@@ -208,12 +284,19 @@ public class MiscFunctions {
 
     private static PromQLResult deriv(List<PromQLResult> children, List<PromPlanNode> childNodes, EvalParams params) {
         return rangeFunc(children, childNodes, params, windowSamples -> {
-            if (windowSamples.size() < 2) return Double.NaN;
-            // Simple linear regression slope
-            int n = windowSamples.size();
-            double sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
-            double baseTime = windowSamples.getFirst().getTimestamp() / 1000.0;
+            // Filter out histogram samples for deriv
+            List<Sample> floatSamples = new ArrayList<>();
             for (Sample s : windowSamples) {
+                if (!(s instanceof HistogramSample)) {
+                    floatSamples.add(s);
+                }
+            }
+            if (floatSamples.size() < 2) return null;
+            // Simple linear regression slope
+            int n = floatSamples.size();
+            double sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
+            double baseTime = floatSamples.getFirst().getTimestamp() / 1000.0;
+            for (Sample s : floatSamples) {
                 double x = s.getTimestamp() / 1000.0 - baseTime;
                 double y = s.getValue();
                 sumX += x;
@@ -231,8 +314,26 @@ public class MiscFunctions {
         return rangeFunc(children, childNodes, params, windowSamples -> {
             int count = 0;
             for (int i = 1; i < windowSamples.size(); i++) {
-                if (windowSamples.get(i).getValue() < windowSamples.get(i - 1).getValue()) {
+                Sample prevSample = windowSamples.get(i - 1);
+                Sample currSample = windowSamples.get(i);
+                boolean prevIsHist = prevSample instanceof HistogramSample;
+                boolean currIsHist = currSample instanceof HistogramSample;
+
+                if (prevIsHist != currIsHist) {
+                    // Type change (float→histogram or histogram→float) counts as a reset
                     count++;
+                } else if (currIsHist) {
+                    // Both histograms: check counter reset hint or any bucket/count decrease
+                    HistogramSample currH = (HistogramSample) currSample;
+                    HistogramSample prevH = (HistogramSample) prevSample;
+                    if (currH.getCounterResetHint() == HistogramSample.CounterResetHint.COUNTER_RESET || currH.detectReset(prevH)) {
+                        count++;
+                    }
+                } else {
+                    // Both floats: standard reset detection
+                    if (currSample.getValue() < prevSample.getValue()) {
+                        count++;
+                    }
                 }
             }
             return (double) count;
@@ -264,9 +365,15 @@ public class MiscFunctions {
         for (TimeSeries ts : input.getSeries()) {
             List<Sample> newSamples = new ArrayList<>();
             SampleList samples = ts.getSamples();
-            for (int i = 0; i < samples.size(); i++) {
-                double clamped = Math.max(minVal, Math.min(maxVal, samples.getValue(i)));
-                newSamples.add(new FloatSample(samples.getTimestamp(i), clamped));
+            for (Sample sample : samples) {
+                if (sample instanceof HistogramSample) {
+                    continue;  // Skip histogram samples
+                }
+                double clamped = Math.max(minVal, Math.min(maxVal, sample.getValue()));
+                newSamples.add(new FloatSample(sample.getTimestamp(), clamped));
+            }
+            if (newSamples.isEmpty()) {
+                continue;  // Skip series with only histogram samples
             }
             result.add(new TimeSeries(newSamples, ts.getLabels(), ts.getMinTimestamp(), ts.getMaxTimestamp(), ts.getStep(), ts.getAlias()));
         }
@@ -275,7 +382,11 @@ public class MiscFunctions {
 
     @FunctionalInterface
     private interface WindowReducer {
-        double reduce(List<Sample> windowSamples);
+        /**
+         * Reduces a window of samples to a single value.
+         * Return null to skip this timestamp (e.g., no valid samples for computation).
+         */
+        Double reduce(List<Sample> windowSamples);
     }
 
     private static PromQLResult rangeFunc(
@@ -314,7 +425,8 @@ public class MiscFunctions {
                 List<Sample> windowSamples = RateFunctions.getSamplesInWindow(ts.getSamples(), effectiveEval - rangeMs, effectiveEval);
                 if (windowSamples.isEmpty()) continue;
 
-                double val = reducer.reduce(windowSamples);
+                Double val = reducer.reduce(windowSamples);
+                if (val == null) continue;
                 resultSamples.add(new FloatSample(evalTime, val));
             }
 

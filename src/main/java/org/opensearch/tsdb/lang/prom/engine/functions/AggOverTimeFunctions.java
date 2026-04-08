@@ -8,6 +8,7 @@
 package org.opensearch.tsdb.lang.prom.engine.functions;
 
 import org.opensearch.tsdb.core.model.FloatSample;
+import org.opensearch.tsdb.core.model.HistogramSample;
 import org.opensearch.tsdb.core.model.Sample;
 import org.opensearch.tsdb.lang.prom.common.FunctionType;
 import org.opensearch.tsdb.lang.prom.engine.EvalParams;
@@ -31,17 +32,10 @@ public class AggOverTimeFunctions {
     private AggOverTimeFunctions() {}
 
     public static void register(FunctionRegistry registry) {
-        registry.register(FunctionType.AVG_OVER_TIME, aggOverTimeRaw(vals -> {
-            double sum = kahanSum(vals);
-            if (Double.isInfinite(sum) && vals.stream().noneMatch(v -> Double.isInfinite(v))) {
-                // Sum overflowed but no Inf in input: fall back to incremental mean
-                return incrementalMean(vals);
-            }
-            return sum / vals.size();
-        }));
-        registry.register(FunctionType.SUM_OVER_TIME, aggOverTimeRaw(vals -> { return kahanSum(vals); }));
+        registry.register(FunctionType.AVG_OVER_TIME, histogramAwareOverTime(true));
+        registry.register(FunctionType.SUM_OVER_TIME, histogramAwareOverTime(false));
         // min/max ignore NaN
-        registry.register(FunctionType.MIN_OVER_TIME, aggOverTimeRaw(vals -> {
+        registry.register(FunctionType.MIN_OVER_TIME, aggOverTimeRaw(true, vals -> {
             double min = Double.POSITIVE_INFINITY;
             boolean hasNonNaN = false;
             for (Double v : vals) {
@@ -51,7 +45,7 @@ public class AggOverTimeFunctions {
             }
             return hasNonNaN ? min : Double.NaN;
         }));
-        registry.register(FunctionType.MAX_OVER_TIME, aggOverTimeRaw(vals -> {
+        registry.register(FunctionType.MAX_OVER_TIME, aggOverTimeRaw(true, vals -> {
             double max = Double.NEGATIVE_INFINITY;
             boolean hasNonNaN = false;
             for (Double v : vals) {
@@ -61,12 +55,12 @@ public class AggOverTimeFunctions {
             }
             return hasNonNaN ? max : Double.NaN;
         }));
-        // count_over_time counts ALL samples including NaN
-        registry.register(FunctionType.COUNT_OVER_TIME, aggOverTimeRaw(vals -> (double) vals.size()));
-        // last_over_time returns last value including NaN
-        registry.register(FunctionType.LAST_OVER_TIME, aggOverTimeRaw(vals -> vals.getLast()));
-        registry.register(FunctionType.PRESENT_OVER_TIME, aggOverTimeRaw(vals -> 1.0));
-        registry.register(FunctionType.STDDEV_OVER_TIME, aggOverTimeRaw(vals -> {
+        // count_over_time counts ALL samples including NaN and histograms
+        registry.register(FunctionType.COUNT_OVER_TIME, aggOverTimeRaw(false, vals -> (double) vals.size()));
+        // last_over_time returns last sample (float or histogram)
+        registry.register(FunctionType.LAST_OVER_TIME, lastOverTime());
+        registry.register(FunctionType.PRESENT_OVER_TIME, aggOverTimeRaw(false, vals -> 1.0));
+        registry.register(FunctionType.STDDEV_OVER_TIME, aggOverTimeRaw(true, vals -> {
             if (vals.stream().anyMatch(v -> Double.isNaN(v))) return Double.NaN;
             double m = 0, s = 0;
             for (int i = 0; i < vals.size(); i++) {
@@ -76,7 +70,7 @@ public class AggOverTimeFunctions {
             }
             return Math.sqrt(s / vals.size());
         }));
-        registry.register(FunctionType.STDVAR_OVER_TIME, aggOverTimeRaw(vals -> {
+        registry.register(FunctionType.STDVAR_OVER_TIME, aggOverTimeRaw(true, vals -> {
             if (vals.stream().anyMatch(v -> Double.isNaN(v))) return Double.NaN;
             double m = 0, s = 0;
             for (int i = 0; i < vals.size(); i++) {
@@ -90,10 +84,163 @@ public class AggOverTimeFunctions {
     }
 
     /**
+     * Histogram-aware sum/avg_over_time.
+     * - All floats: standard float sum/avg
+     * - All histograms: histogram sum (and divide by count for avg)
+     * - Mixed: produce no result (Prometheus emits a warning)
+     */
+    private static PromQLFunction histogramAwareOverTime(boolean isAvg) {
+        return (children, childNodes, params) -> {
+            if (children.isEmpty()) return PromQLResult.empty();
+            long rangeMs = getRangeMs(childNodes);
+            long[] evalTimestamps = params.evalTimestamps();
+            Long atMs = getAtTimestampMs(childNodes);
+            long offsetMs = getOffsetMs(childNodes);
+
+            List<TimeSeries> input = children.getFirst().getSeries();
+            List<TimeSeries> result = new ArrayList<>();
+
+            for (TimeSeries ts : input) {
+                List<Sample> resultSamples = new ArrayList<>();
+
+                for (long evalTime : evalTimestamps) {
+                    long effectiveEval = (atMs != null) ? (atMs - offsetMs) : (evalTime - offsetMs);
+                    List<Sample> windowSamples = RateFunctions.getSamplesInWindow(ts.getSamples(), effectiveEval - rangeMs, effectiveEval);
+                    if (windowSamples.isEmpty()) continue;
+
+                    // Classify samples
+                    List<Double> floatValues = new ArrayList<>();
+                    List<HistogramSample> histSamples = new ArrayList<>();
+                    for (Sample s : windowSamples) {
+                        if (s instanceof HistogramSample hs) {
+                            histSamples.add(hs);
+                        } else {
+                            floatValues.add(s.getValue());
+                        }
+                    }
+
+                    if (!floatValues.isEmpty() && !histSamples.isEmpty()) {
+                        // Mixed: skip (Prometheus produces empty for mixed input)
+                        continue;
+                    }
+
+                    if (!histSamples.isEmpty()) {
+                        // All histograms: sum them
+                        HistogramSample sum = histSamples.getFirst();
+                        for (int i = 1; i < histSamples.size(); i++) {
+                            sum = sum.add(histSamples.get(i));
+                        }
+                        if (isAvg) {
+                            sum = sum.divide(histSamples.size());
+                        }
+                        resultSamples.add(
+                            new HistogramSample(
+                                evalTime,
+                                sum.getSchema(),
+                                sum.getSum(),
+                                sum.getCount(),
+                                sum.getZeroCount(),
+                                sum.getZeroThreshold(),
+                                sum.getPositiveSpans(),
+                                sum.getPositiveBuckets(),
+                                sum.getNegativeSpans(),
+                                sum.getNegativeBuckets(),
+                                sum.getCustomValues(),
+                                sum.getCounterResetHint()
+                            )
+                        );
+                    } else {
+                        // All floats
+                        double val;
+                        if (isAvg) {
+                            double sum = kahanSum(floatValues);
+                            if (Double.isInfinite(sum) && floatValues.stream().noneMatch(v -> Double.isInfinite(v))) {
+                                val = incrementalMean(floatValues);
+                            } else {
+                                val = sum / floatValues.size();
+                            }
+                        } else {
+                            val = kahanSum(floatValues);
+                        }
+                        resultSamples.add(new FloatSample(evalTime, val));
+                    }
+                }
+
+                if (!resultSamples.isEmpty()) {
+                    result.add(
+                        new TimeSeries(resultSamples, ts.getLabels(), params.startMs(), params.endMs(), params.stepMs(), ts.getAlias())
+                    );
+                }
+            }
+
+            return PromQLResult.matrix(result);
+        };
+    }
+
+    /**
+     * last_over_time: returns the last sample (preserves histogram if it's the last).
+     */
+    private static PromQLFunction lastOverTime() {
+        return (children, childNodes, params) -> {
+            if (children.isEmpty()) return PromQLResult.empty();
+            long rangeMs = getRangeMs(childNodes);
+            long[] evalTimestamps = params.evalTimestamps();
+            Long atMs = getAtTimestampMs(childNodes);
+            long offsetMs = getOffsetMs(childNodes);
+
+            List<TimeSeries> input = children.getFirst().getSeries();
+            List<TimeSeries> result = new ArrayList<>();
+
+            for (TimeSeries ts : input) {
+                List<Sample> resultSamples = new ArrayList<>();
+
+                for (long evalTime : evalTimestamps) {
+                    long effectiveEval = (atMs != null) ? (atMs - offsetMs) : (evalTime - offsetMs);
+                    List<Sample> windowSamples = RateFunctions.getSamplesInWindow(ts.getSamples(), effectiveEval - rangeMs, effectiveEval);
+                    if (windowSamples.isEmpty()) continue;
+
+                    Sample lastSample = windowSamples.getLast();
+                    if (lastSample instanceof HistogramSample hs) {
+                        resultSamples.add(
+                            new HistogramSample(
+                                evalTime,
+                                hs.getSchema(),
+                                hs.getSum(),
+                                hs.getCount(),
+                                hs.getZeroCount(),
+                                hs.getZeroThreshold(),
+                                hs.getPositiveSpans(),
+                                hs.getPositiveBuckets(),
+                                hs.getNegativeSpans(),
+                                hs.getNegativeBuckets(),
+                                hs.getCustomValues(),
+                                hs.getCounterResetHint()
+                            )
+                        );
+                    } else {
+                        resultSamples.add(new FloatSample(evalTime, lastSample.getValue()));
+                    }
+                }
+
+                if (!resultSamples.isEmpty()) {
+                    result.add(
+                        new TimeSeries(resultSamples, ts.getLabels(), params.startMs(), params.endMs(), params.stepMs(), ts.getAlias())
+                    );
+                }
+            }
+
+            return PromQLResult.matrix(result);
+        };
+    }
+
+    /**
      * Agg-over-time variant that passes ALL values including NaN to the reducer.
      * The reducer is responsible for NaN handling.
+     *
+     * @param skipHistograms if true, histogram samples are filtered out before value extraction.
+     *                       If all samples in a window are histograms, that window produces no result.
      */
-    private static PromQLFunction aggOverTimeRaw(ToDoubleFunction<List<Double>> reducer) {
+    private static PromQLFunction aggOverTimeRaw(boolean skipHistograms, ToDoubleFunction<List<Double>> reducer) {
         return (children, childNodes, params) -> {
             if (children.isEmpty()) return PromQLResult.empty();
             long rangeMs = getRangeMs(childNodes);
@@ -117,8 +264,13 @@ public class AggOverTimeFunctions {
 
                     List<Double> values = new ArrayList<>();
                     for (Sample s : windowSamples) {
+                        if (skipHistograms && s instanceof HistogramSample) {
+                            continue;  // Skip histogram samples for float-only aggregations
+                        }
                         values.add(s.getValue());
                     }
+
+                    if (values.isEmpty()) continue;  // All samples were histograms
 
                     double val = reducer.applyAsDouble(values);
                     resultSamples.add(new FloatSample(evalTime, val));

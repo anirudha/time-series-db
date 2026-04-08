@@ -811,6 +811,7 @@ public class SampleStorageBenchmark {
                 timestamp,
                 Arrays.asList((double) index, (double) index + 1, (double) index + 2, (double) index + 3, (double) index + 4)
             );
+            case HISTOGRAM_SAMPLE -> throw new UnsupportedOperationException("HistogramSample not used in benchmarks");
         };
     }
 

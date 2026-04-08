@@ -9,6 +9,7 @@ package org.opensearch.tsdb.lang.prom.engine;
 
 import org.opensearch.tsdb.core.model.ByteLabels;
 import org.opensearch.tsdb.core.model.FloatSample;
+import org.opensearch.tsdb.core.model.HistogramSample;
 import org.opensearch.tsdb.core.model.Labels;
 import org.opensearch.tsdb.core.model.Sample;
 import org.opensearch.tsdb.core.model.SampleList;
@@ -147,12 +148,12 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
 
                 // Find the latest sample in (windowStart, adjustedEvalTime]
                 Sample latest = null;
-                for (int i = 0; i < samples.size(); i++) {
-                    long t = samples.getTimestamp(i);
-                    double v = samples.getValue(i);
+                List<Sample> sampleList = samples.toList();
+                for (Sample s : sampleList) {
+                    long t = s.getTimestamp();
                     if (t > windowStart && t <= adjustedEvalTime) {
                         if (latest == null || t > latest.getTimestamp()) {
-                            latest = new FloatSample(t, v);
+                            latest = s;
                         }
                     }
                 }
@@ -161,7 +162,26 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
                     // Use eval time as the result timestamp (Prometheus convention for instant vectors)
                     // Unless keepOriginalTimestamps is set (for timestamp() function)
                     long resultTs = keepOriginalTimestamps ? latest.getTimestamp() : evalTime;
-                    resultSamples.add(new FloatSample(resultTs, latest.getValue()));
+                    if (latest instanceof HistogramSample hs) {
+                        resultSamples.add(
+                            new HistogramSample(
+                                resultTs,
+                                hs.getSchema(),
+                                hs.getSum(),
+                                hs.getCount(),
+                                hs.getZeroCount(),
+                                hs.getZeroThreshold(),
+                                hs.getPositiveSpans(),
+                                hs.getPositiveBuckets(),
+                                hs.getNegativeSpans(),
+                                hs.getNegativeBuckets(),
+                                hs.getCustomValues(),
+                                hs.getCounterResetHint()
+                            )
+                        );
+                    } else {
+                        resultSamples.add(new FloatSample(resultTs, latest.getValue()));
+                    }
                 }
             }
 
@@ -418,19 +438,23 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
         Labels outLabels = computeGroupLabels(group, modifier, groupLabels);
 
         return switch (aggType) {
-            case SUM -> List.of(sampleWiseAgg(group, outLabels, AggOp.SUM));
-            case AVG -> List.of(sampleWiseAgg(group, outLabels, AggOp.AVG));
-            case MIN -> List.of(sampleWiseAgg(group, outLabels, AggOp.MIN));
-            case MAX -> List.of(sampleWiseAgg(group, outLabels, AggOp.MAX));
-            case COUNT -> List.of(sampleWiseAgg(group, outLabels, AggOp.COUNT));
-            case STDDEV -> List.of(sampleWiseAgg(group, outLabels, AggOp.STDDEV));
-            case STDVAR -> List.of(sampleWiseAgg(group, outLabels, AggOp.STDVAR));
-            case GROUP -> List.of(sampleWiseAgg(group, outLabels, AggOp.GROUP));
+            case SUM -> nullableList(sampleWiseAgg(group, outLabels, AggOp.SUM));
+            case AVG -> nullableList(sampleWiseAgg(group, outLabels, AggOp.AVG));
+            case MIN -> nullableList(sampleWiseAgg(group, outLabels, AggOp.MIN));
+            case MAX -> nullableList(sampleWiseAgg(group, outLabels, AggOp.MAX));
+            case COUNT -> nullableList(sampleWiseAgg(group, outLabels, AggOp.COUNT));
+            case STDDEV -> nullableList(sampleWiseAgg(group, outLabels, AggOp.STDDEV));
+            case STDVAR -> nullableList(sampleWiseAgg(group, outLabels, AggOp.STDVAR));
+            case GROUP -> nullableList(sampleWiseAgg(group, outLabels, AggOp.GROUP));
             case TOPK -> topBottomK(group, numericParam, true);
             case BOTTOMK -> topBottomK(group, numericParam, false);
-            case QUANTILE -> List.of(quantileAgg(group, outLabels, numericParam));
+            case QUANTILE -> nullableList(quantileAgg(group, outLabels, numericParam));
             case COUNT_VALUES -> throw new IllegalStateException("COUNT_VALUES should be handled directly in visit(AggregationPlanNode)");
         };
+    }
+
+    private static List<TimeSeries> nullableList(TimeSeries ts) {
+        return ts == null ? Collections.emptyList() : List.of(ts);
     }
 
     private enum AggOp {
@@ -449,13 +473,63 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
         List<Sample> resultSamples = new ArrayList<>();
 
         for (long ts : evalTimestamps) {
-            // Collect all values including NaN (needed for NaN propagation semantics)
+            // Collect all float values and histogram samples
             List<Double> allValues = new ArrayList<>();
+            List<HistogramSample> histSamples = new ArrayList<>();
+            boolean hasAnySample = false;
             for (TimeSeries series : group) {
                 Double val = getSampleValueAt(series, ts);
                 if (val != null) {
                     allValues.add(val);
+                    hasAnySample = true;
+                } else {
+                    HistogramSample hs = getHistogramSampleAt(series, ts);
+                    if (hs != null) {
+                        histSamples.add(hs);
+                        hasAnySample = true;
+                    }
                 }
+            }
+
+            // For GROUP, produce 1.0 if any sample (float or histogram) exists
+            if (op == AggOp.GROUP && hasAnySample) {
+                resultSamples.add(new FloatSample(ts, 1.0));
+                continue;
+            }
+
+            // For SUM/AVG: histogram support
+            if ((op == AggOp.SUM || op == AggOp.AVG) && !histSamples.isEmpty() && allValues.isEmpty()) {
+                // All histograms: sum them
+                HistogramSample sum = histSamples.getFirst();
+                for (int i = 1; i < histSamples.size(); i++) {
+                    sum = sum.add(histSamples.get(i));
+                }
+                if (op == AggOp.AVG) {
+                    sum = sum.divide(histSamples.size());
+                }
+                resultSamples.add(
+                    new HistogramSample(
+                        ts,
+                        sum.getSchema(),
+                        sum.getSum(),
+                        sum.getCount(),
+                        sum.getZeroCount(),
+                        sum.getZeroThreshold(),
+                        sum.getPositiveSpans(),
+                        sum.getPositiveBuckets(),
+                        sum.getNegativeSpans(),
+                        sum.getNegativeBuckets(),
+                        sum.getCustomValues(),
+                        sum.getCounterResetHint()
+                    )
+                );
+                continue;
+            }
+
+            // For COUNT: count both float and histogram samples
+            if (op == AggOp.COUNT && hasAnySample) {
+                resultSamples.add(new FloatSample(ts, (double) (allValues.size() + histSamples.size())));
+                continue;
             }
 
             if (allValues.isEmpty()) continue;
@@ -521,6 +595,7 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
             resultSamples.add(new FloatSample(ts, result));
         }
 
+        if (resultSamples.isEmpty()) return null;
         return new TimeSeries(resultSamples, outLabels, evalParams.startMs(), evalParams.endMs(), evalParams.stepMs(), null);
     }
 
@@ -528,8 +603,16 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
         if (k == null || k <= 0) return Collections.emptyList();
         int kInt = k.intValue();
 
+        // Filter out series that only contain histogram samples (no float values)
+        List<TimeSeries> floatSeries = new ArrayList<>();
+        for (TimeSeries ts : group) {
+            if (!Double.isNaN(getLatestValue(ts)) || hasAnyFloatSample(ts)) {
+                floatSeries.add(ts);
+            }
+        }
+
         // Sort by latest sample value, NaN always sorts to the end
-        List<TimeSeries> sorted = new ArrayList<>(group);
+        List<TimeSeries> sorted = new ArrayList<>(floatSeries);
         sorted.sort((a, b) -> {
             double va = getLatestValue(a);
             double vb = getLatestValue(b);
@@ -573,6 +656,7 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
             resultSamples.add(new FloatSample(ts, result));
         }
 
+        if (resultSamples.isEmpty()) return null;
         return new TimeSeries(resultSamples, outLabels, evalParams.startMs(), evalParams.endMs(), evalParams.stepMs(), null);
     }
 
@@ -608,10 +692,16 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
 
         for (long ts : evalTimestamps) {
             for (TimeSeries series : allSeries) {
+                // Try float value first, then histogram
+                String valStr;
                 Double val = getSampleValueAt(series, ts);
-                if (val == null || isStaleNaN(val)) continue;
-
-                String valStr = formatValue(val);
+                if (val != null && !isStaleNaN(val)) {
+                    valStr = formatValue(val);
+                } else {
+                    HistogramSample hs = getHistogramSampleAt(series, ts);
+                    if (hs == null) continue;
+                    valStr = hs.toCompactString();
+                }
 
                 // Compute output labels for this series: apply grouping, remove __name__, set value label
                 Map<String, String> outMap = new LinkedHashMap<>();
@@ -705,11 +795,45 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
         List<TimeSeries> result = new ArrayList<>();
         for (TimeSeries ts : vectorSeries) {
             List<Sample> newSamples = new ArrayList<>();
-            SampleList samples = ts.getSamples();
+            List<Sample> sampleList = ts.getSamples().toList();
 
-            for (int i = 0; i < samples.size(); i++) {
-                long sTimestamp = samples.getTimestamp(i);
-                double sValue = samples.getValue(i);
+            for (Sample sample : sampleList) {
+                long sTimestamp = sample.getTimestamp();
+
+                // Handle histogram * scalar or histogram / scalar
+                if (sample instanceof HistogramSample hs) {
+                    if (op == BinaryOp.MUL || op == BinaryOp.DIV) {
+                        HistogramSample resultHist;
+                        if (op == BinaryOp.MUL) {
+                            resultHist = hs.multiply(scalarVal);
+                        } else {
+                            // histogram / scalar
+                            resultHist = scalarOnLeft ? null : hs.divide(scalarVal);
+                        }
+                        if (resultHist != null) {
+                            newSamples.add(
+                                new HistogramSample(
+                                    sTimestamp,
+                                    resultHist.getSchema(),
+                                    resultHist.getSum(),
+                                    resultHist.getCount(),
+                                    resultHist.getZeroCount(),
+                                    resultHist.getZeroThreshold(),
+                                    resultHist.getPositiveSpans(),
+                                    resultHist.getPositiveBuckets(),
+                                    resultHist.getNegativeSpans(),
+                                    resultHist.getNegativeBuckets(),
+                                    resultHist.getCustomValues(),
+                                    resultHist.getCounterResetHint()
+                                )
+                            );
+                        }
+                    }
+                    // Other ops on histograms with scalars: skip
+                    continue;
+                }
+
+                double sValue = sample.getValue();
                 double lv = scalarOnLeft ? scalarVal : sValue;
                 double rv = scalarOnLeft ? sValue : scalarVal;
                 double val = applyBinaryOp(op, lv, rv, node.isBoolModifier());
@@ -792,11 +916,92 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
 
             for (TimeSeries rightTs : rightMatches) {
                 List<Sample> newSamples = new ArrayList<>();
-                SampleList leftSamples = leftTs.getSamples();
+                List<Sample> leftSampleList = leftTs.getSamples().toList();
 
-                for (int i = 0; i < leftSamples.size(); i++) {
-                    long lsTimestamp = leftSamples.getTimestamp(i);
-                    double lsValue = leftSamples.getValue(i);
+                for (Sample leftSample : leftSampleList) {
+                    long lsTimestamp = leftSample.getTimestamp();
+
+                    // Handle histogram on left side
+                    if (leftSample instanceof HistogramSample leftH) {
+                        // Check for histogram * float or histogram / float
+                        if (op == BinaryOp.MUL || op == BinaryOp.DIV) {
+                            Double rv = getSampleValueAt(rightTs, lsTimestamp);
+                            if (rv == null) continue;
+                            HistogramSample resultHist = (op == BinaryOp.MUL) ? leftH.multiply(rv) : leftH.divide(rv);
+                            newSamples.add(
+                                new HistogramSample(
+                                    lsTimestamp,
+                                    resultHist.getSchema(),
+                                    resultHist.getSum(),
+                                    resultHist.getCount(),
+                                    resultHist.getZeroCount(),
+                                    resultHist.getZeroThreshold(),
+                                    resultHist.getPositiveSpans(),
+                                    resultHist.getPositiveBuckets(),
+                                    resultHist.getNegativeSpans(),
+                                    resultHist.getNegativeBuckets(),
+                                    resultHist.getCustomValues(),
+                                    resultHist.getCounterResetHint()
+                                )
+                            );
+                            continue;
+                        }
+
+                        HistogramSample rightH = getHistogramSampleAt(rightTs, lsTimestamp);
+                        if (rightH == null) continue;
+
+                        if (op == BinaryOp.EQ || op == BinaryOp.NEQ) {
+                            boolean equal = leftH.contentEquals(rightH);
+                            if (op == BinaryOp.EQ) {
+                                if (node.isBoolModifier()) {
+                                    newSamples.add(new FloatSample(lsTimestamp, equal ? 1.0 : 0.0));
+                                } else if (equal) {
+                                    // Return the histogram itself
+                                    newSamples.add(
+                                        new HistogramSample(
+                                            lsTimestamp,
+                                            leftH.getSchema(),
+                                            leftH.getSum(),
+                                            leftH.getCount(),
+                                            leftH.getZeroCount(),
+                                            leftH.getZeroThreshold(),
+                                            leftH.getPositiveSpans(),
+                                            leftH.getPositiveBuckets(),
+                                            leftH.getNegativeSpans(),
+                                            leftH.getNegativeBuckets(),
+                                            leftH.getCustomValues(),
+                                            leftH.getCounterResetHint()
+                                        )
+                                    );
+                                }
+                            } else { // NEQ
+                                if (node.isBoolModifier()) {
+                                    newSamples.add(new FloatSample(lsTimestamp, equal ? 0.0 : 1.0));
+                                } else if (!equal) {
+                                    newSamples.add(
+                                        new HistogramSample(
+                                            lsTimestamp,
+                                            leftH.getSchema(),
+                                            leftH.getSum(),
+                                            leftH.getCount(),
+                                            leftH.getZeroCount(),
+                                            leftH.getZeroThreshold(),
+                                            leftH.getPositiveSpans(),
+                                            leftH.getPositiveBuckets(),
+                                            leftH.getNegativeSpans(),
+                                            leftH.getNegativeBuckets(),
+                                            leftH.getCustomValues(),
+                                            leftH.getCounterResetHint()
+                                        )
+                                    );
+                                }
+                            }
+                        }
+                        // Other ops on histogram-histogram: skip
+                        continue;
+                    }
+
+                    double lsValue = leftSample.getValue();
                     Double rv = getSampleValueAt(rightTs, lsTimestamp);
                     if (rv == null) continue;
 
@@ -1098,23 +1303,68 @@ public class PromQLEngine extends PromPlanVisitor<PromQLResult> {
 
     private static Double getSampleValueAt(TimeSeries ts, long timestamp) {
         SampleList samples = ts.getSamples();
+        List<Sample> list = samples.toList();
         // First try exact timestamp match
-        for (int i = 0; i < samples.size(); i++) {
-            if (samples.getTimestamp(i) == timestamp) {
-                return samples.getValue(i);
+        for (Sample s : list) {
+            if (s.getTimestamp() == timestamp) {
+                // Skip histogram samples for float operations
+                if (s instanceof HistogramSample) return null;
+                return s.getValue();
             }
         }
         // For instant vectors (single sample with original timestamp), return the single sample
-        if (samples.size() == 1) {
-            return samples.getValue(0);
+        if (list.size() == 1) {
+            Sample s = list.getFirst();
+            if (s instanceof HistogramSample) return null;
+            return s.getValue();
         }
         return null;
+    }
+
+    /**
+     * Get the histogram sample at a given timestamp, or null if not found or not a histogram.
+     */
+    public static HistogramSample getHistogramSampleAt(TimeSeries ts, long timestamp) {
+        List<Sample> list = ts.getSamples().toList();
+        for (Sample s : list) {
+            if (s.getTimestamp() == timestamp && s instanceof HistogramSample hs) {
+                return hs;
+            }
+        }
+        if (list.size() == 1 && list.getFirst() instanceof HistogramSample hs) {
+            return hs;
+        }
+        return null;
+    }
+
+    /**
+     * Get the latest sample (of any type) from a TimeSeries.
+     */
+    public static Sample getLatestSample(TimeSeries ts) {
+        List<Sample> list = ts.getSamples().toList();
+        if (list.isEmpty()) return null;
+        return list.getLast();
     }
 
     private static double getLatestValue(TimeSeries ts) {
         SampleList samples = ts.getSamples();
         if (samples.size() == 0) return Double.NaN;
-        return samples.getValue(samples.size() - 1);
+        // Skip histogram samples — find latest float sample
+        List<Sample> list = samples.toList();
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (!(list.get(i) instanceof HistogramSample)) {
+                return list.get(i).getValue();
+            }
+        }
+        return Double.NaN;
+    }
+
+    private static boolean hasAnyFloatSample(TimeSeries ts) {
+        List<Sample> list = ts.getSamples().toList();
+        for (Sample s : list) {
+            if (!(s instanceof HistogramSample)) return true;
+        }
+        return false;
     }
 
     private static double percentile(List<Double> sortedValues, double phi) {

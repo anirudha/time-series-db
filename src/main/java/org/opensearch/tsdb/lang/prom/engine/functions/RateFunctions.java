@@ -8,6 +8,7 @@
 package org.opensearch.tsdb.lang.prom.engine.functions;
 
 import org.opensearch.tsdb.core.model.FloatSample;
+import org.opensearch.tsdb.core.model.HistogramSample;
 import org.opensearch.tsdb.core.model.Sample;
 import org.opensearch.tsdb.core.model.SampleList;
 import org.opensearch.tsdb.lang.prom.engine.EvalParams;
@@ -79,6 +80,43 @@ public class RateFunctions {
 
                 Sample last = windowSamples.getLast();
                 Sample prev = windowSamples.get(windowSamples.size() - 2);
+
+                // Handle histogram irate
+                if (last instanceof HistogramSample lastH && prev instanceof HistogramSample prevH) {
+                    double durationSeconds = (last.getTimestamp() - prev.getTimestamp()) / 1000.0;
+                    if (durationSeconds > 0) {
+                        HistogramSample diff;
+                        // If schemas differ or counter reset detected, use just the last value
+                        if (lastH.getSchema() != prevH.getSchema() || lastH.detectReset(prevH)) {
+                            diff = lastH;
+                        } else {
+                            diff = lastH.subtract(prevH);
+                        }
+                        HistogramSample rate = diff.divide(durationSeconds);
+                        resultSamples.add(
+                            new HistogramSample(
+                                evalTime,
+                                rate.getSchema(),
+                                rate.getSum(),
+                                rate.getCount(),
+                                rate.getZeroCount(),
+                                rate.getZeroThreshold(),
+                                rate.getPositiveSpans(),
+                                rate.getPositiveBuckets(),
+                                rate.getNegativeSpans(),
+                                rate.getNegativeBuckets(),
+                                rate.getCustomValues(),
+                                rate.getCounterResetHint()
+                            )
+                        );
+                    }
+                    continue;
+                }
+
+                // Mixed float/histogram — skip if types don't match
+                if (last instanceof HistogramSample || prev instanceof HistogramSample) {
+                    continue;
+                }
 
                 double resultValue = last.getValue() - prev.getValue();
                 // Handle counter reset
@@ -205,6 +243,11 @@ public class RateFunctions {
                     resultValue /= (rangeMs / 1000.0);
                 }
 
+                // Prometheus v2.52+ rounds increase() results to nearest integer
+                if (isCounter && !isRate && resultValue > 0) {
+                    resultValue = Math.round(resultValue);
+                }
+
                 resultSamples.add(new FloatSample(evalTime, resultValue));
             }
 
@@ -269,14 +312,15 @@ public class RateFunctions {
 
     /**
      * Extracts samples within (startMs, endMs] from the sample list, excluding stale markers.
+     * Preserves HistogramSample instances.
      */
     static List<Sample> getSamplesInWindow(SampleList samples, long startMs, long endMs) {
         List<Sample> window = new ArrayList<>();
-        for (int i = 0; i < samples.size(); i++) {
-            long t = samples.getTimestamp(i);
-            double v = samples.getValue(i);
-            if (t > startMs && t <= endMs && !isStaleNaN(v)) {
-                window.add(new FloatSample(t, v));
+        List<Sample> allSamples = samples.toList();
+        for (Sample s : allSamples) {
+            long t = s.getTimestamp();
+            if (t > startMs && t <= endMs && !isStaleNaN(s.getValue())) {
+                window.add(s);
             }
         }
         return window;

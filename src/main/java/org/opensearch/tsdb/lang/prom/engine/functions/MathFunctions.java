@@ -8,6 +8,7 @@
 package org.opensearch.tsdb.lang.prom.engine.functions;
 
 import org.opensearch.tsdb.core.model.FloatSample;
+import org.opensearch.tsdb.core.model.HistogramSample;
 import org.opensearch.tsdb.core.model.Sample;
 import org.opensearch.tsdb.core.model.SampleList;
 import org.opensearch.tsdb.lang.prom.common.FunctionType;
@@ -63,8 +64,14 @@ public class MathFunctions {
             for (TimeSeries ts : input) {
                 List<Sample> newSamples = new ArrayList<>();
                 SampleList samples = ts.getSamples();
-                for (int i = 0; i < samples.size(); i++) {
-                    newSamples.add(new FloatSample(samples.getTimestamp(i), op.applyAsDouble(samples.getValue(i))));
+                for (Sample sample : samples) {
+                    if (sample instanceof HistogramSample) {
+                        continue;  // Skip histogram samples for math functions
+                    }
+                    newSamples.add(new FloatSample(sample.getTimestamp(), op.applyAsDouble(sample.getValue())));
+                }
+                if (newSamples.isEmpty()) {
+                    continue;  // Skip series with only histogram samples
                 }
                 result.add(
                     new TimeSeries(newSamples, ts.getLabels(), ts.getMinTimestamp(), ts.getMaxTimestamp(), ts.getStep(), ts.getAlias())
@@ -91,8 +98,11 @@ public class MathFunctions {
         for (TimeSeries ts : input) {
             List<Sample> newSamples = new ArrayList<>();
             SampleList samples = ts.getSamples();
-            for (int i = 0; i < samples.size(); i++) {
-                double val = samples.getValue(i);
+            for (Sample sample : samples) {
+                if (sample instanceof HistogramSample) {
+                    continue;  // Skip histogram samples
+                }
+                double val = sample.getValue();
                 double rounded;
                 if (precision == 0) {
                     rounded = val;
@@ -101,7 +111,10 @@ public class MathFunctions {
                     double inverse = 1.0 / precision;
                     rounded = Math.floor(val * inverse + 0.5) / inverse;
                 }
-                newSamples.add(new FloatSample(samples.getTimestamp(i), rounded));
+                newSamples.add(new FloatSample(sample.getTimestamp(), rounded));
+            }
+            if (newSamples.isEmpty()) {
+                continue;  // Skip series with only histogram samples
             }
             result.add(new TimeSeries(newSamples, ts.getLabels(), ts.getMinTimestamp(), ts.getMaxTimestamp(), ts.getStep(), ts.getAlias()));
         }

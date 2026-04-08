@@ -91,7 +91,14 @@ public enum FunctionType {
     CLAMP_MIN("clamp_min"),
     DELTA("delta"),
     DERIV("deriv"),
+    HISTOGRAM_AVG("histogram_avg"),
+    HISTOGRAM_COUNT("histogram_count"),
+    HISTOGRAM_FRACTION("histogram_fraction"),
     HISTOGRAM_QUANTILE("histogram_quantile"),
+    HISTOGRAM_QUANTILES("histogram_quantiles"),
+    HISTOGRAM_STDDEV("histogram_stddev"),
+    HISTOGRAM_STDVAR("histogram_stdvar"),
+    HISTOGRAM_SUM("histogram_sum"),
     HOLT_WINTERS("holt_winters"),
     PREDICT_LINEAR("predict_linear"),
     RESETS("resets"),
@@ -150,7 +157,9 @@ public enum FunctionType {
     public int getVectorArgumentCount() {
         return switch (this) {
             case TIME, PI -> 0;  // No arguments
-            case HISTOGRAM_QUANTILE, QUANTILE_OVER_TIME -> 2;  // φ scalar + 1 vector (but φ is in arguments list)
+            case HISTOGRAM_QUANTILE, QUANTILE_OVER_TIME -> 2;  // φ scalar + 1 vector
+            case HISTOGRAM_FRACTION -> 3;  // lower, upper scalars + 1 vector
+            case HISTOGRAM_QUANTILES -> -1; // histogram + label + quantiles (variable)
             default -> 1;  // Most functions take 1 vector
         };
     }
@@ -162,6 +171,7 @@ public enum FunctionType {
     public int getScalarArgumentCount() {
         return switch (this) {
             case HISTOGRAM_QUANTILE, QUANTILE_OVER_TIME, CLAMP_MAX, CLAMP_MIN -> 1;
+            case HISTOGRAM_FRACTION -> 2; // lower + upper bounds
             case CLAMP -> 2;  // min and max
             case ROUND -> -1; // Optional to_nearest
             default -> 0;

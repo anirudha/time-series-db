@@ -29,6 +29,7 @@ public class FunctionRegistry {
         MiscFunctions.register(registry);
         SortFunctions.register(registry);
         TypeConversionFunctions.register(registry);
+        HistogramFunctions.register(registry);
         return registry;
     }
 

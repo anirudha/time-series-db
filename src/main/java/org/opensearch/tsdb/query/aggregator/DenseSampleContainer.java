@@ -239,6 +239,7 @@ public class DenseSampleContainer implements SampleContainer {
                 minTimestamp + index * step,
                 Arrays.stream(variableValues[index]).boxed().collect(Collectors.toList())
             );
+            case HISTOGRAM_SAMPLE -> throw new UnsupportedOperationException("HistogramSample not supported in DenseSampleContainer");
         };
     }
 
@@ -365,6 +366,7 @@ public class DenseSampleContainer implements SampleContainer {
             case MULTI_VALUE_SAMPLE -> variableValues[index] == null
                 ? null
                 : new MultiValueSample(timestamp, Arrays.stream(variableValues[index]).boxed().collect(Collectors.toList()));
+            case HISTOGRAM_SAMPLE -> throw new UnsupportedOperationException("HistogramSample not supported in DenseSampleContainer");
         };
     }
 

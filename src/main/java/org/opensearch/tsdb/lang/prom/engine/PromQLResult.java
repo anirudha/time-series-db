@@ -30,7 +30,7 @@ public class PromQLResult {
          * Returns the Prometheus API result type name.
          */
         public String toPromName() {
-            return name().toLowerCase();
+            return name().toLowerCase(java.util.Locale.ROOT);
         }
     }
 

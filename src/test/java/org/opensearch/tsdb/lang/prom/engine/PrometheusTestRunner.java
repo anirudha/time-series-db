@@ -9,6 +9,7 @@ package org.opensearch.tsdb.lang.prom.engine;
 
 import org.opensearch.tsdb.core.model.ByteLabels;
 import org.opensearch.tsdb.core.model.FloatSample;
+import org.opensearch.tsdb.core.model.HistogramSample;
 import org.opensearch.tsdb.core.model.Labels;
 import org.opensearch.tsdb.core.model.Sample;
 import org.opensearch.tsdb.lang.prom.dsl.PromOSTranslator;
@@ -81,12 +82,16 @@ public class PrometheusTestRunner {
                 continue;
             }
 
-            // Handle 'load'
+            // Handle 'load' and 'load_with_nhcb'
             Matcher loadMatch = LOAD_PATTERN.matcher(line);
             if (loadMatch.matches()) {
+                boolean isNhcb = line.startsWith("load_with_nhcb");
                 long stepMs = parseDuration(loadMatch.group(1));
                 i++;
                 i = parseLoadBlock(lines, i, stepMs);
+                if (isNhcb) {
+                    convertClassicToNhcb(stepMs);
+                }
                 continue;
             }
 
@@ -191,29 +196,39 @@ public class PrometheusTestRunner {
                 continue;
             }
 
-            // Strip native histogram data ({{ ... }}) and associated patterns like {{...}}x9 or {{...}}+{{...}}x5
-            boolean hadHistograms = false;
-            if (trimmed.contains("{{")) {
-                hadHistograms = true;
-                // Remove {{...}} blocks (including optional trailing x<count> or +{{...}}x<count>)
-                trimmed = trimmed.replaceAll("\\{\\{[^}]*\\}[^}]*\\}(x\\d+)?", "").trim();
-                // Also remove standalone + that might be left from {{...}}+{{...}} patterns
-                trimmed = trimmed.replaceAll("\\+\\s*$", "").trim();
-                trimmed = trimmed.replaceAll("\\s+\\+\\s+", " ").trim();
-            }
-
-            // Parse series: metric{labels} values...
-            int valuesStart = findValuesStart(trimmed);
+            // Check for native histogram data
+            boolean hasHistograms = trimmed.contains("{{");
 
             String seriesSpec;
             String valuesSpec;
-            if (valuesStart < 0) {
-                // No values found — could be histogram-only series
-                seriesSpec = trimmed;
+            String histSpec = null;
+
+            if (hasHistograms) {
+                // Extract the series spec (metric{labels}) before the histogram data
+                int histStart = trimmed.indexOf("{{");
+                // Find the series spec: everything before the first {{ that looks like a metric/label
+                String beforeHist = trimmed.substring(0, histStart).trim();
+                seriesSpec = beforeHist;
+                histSpec = trimmed.substring(histStart).trim();
                 valuesSpec = "";
+
+                // Handle mixed float + histogram lines (e.g., "metric 0+5x10" before {{...}})
+                // In practice, float values come before {{ in load_with_nhcb but not in native histogram loads
+                int floatValStart = findValuesStart(beforeHist);
+                if (floatValStart >= 0) {
+                    seriesSpec = beforeHist.substring(0, floatValStart).trim();
+                    valuesSpec = beforeHist.substring(floatValStart).trim();
+                }
             } else {
-                seriesSpec = trimmed.substring(0, valuesStart).trim();
-                valuesSpec = trimmed.substring(valuesStart).trim();
+                // Parse series: metric{labels} values...
+                int valuesStart = findValuesStart(trimmed);
+                if (valuesStart < 0) {
+                    seriesSpec = trimmed;
+                    valuesSpec = "";
+                } else {
+                    seriesSpec = trimmed.substring(0, valuesStart).trim();
+                    valuesSpec = trimmed.substring(valuesStart).trim();
+                }
             }
 
             String metricName = parseMetricName(seriesSpec);
@@ -222,32 +237,226 @@ public class PrometheusTestRunner {
                 labels.put("__name__", metricName);
             }
 
-            List<Double> values = parseValues(valuesSpec);
             List<Sample> samples = new ArrayList<>();
-            for (int vi = 0; vi < values.size(); vi++) {
-                Double val = values.get(vi);
-                if (val != null) {
-                    samples.add(new FloatSample(vi * stepMs, val));
+
+            // Parse float values if present
+            if (!valuesSpec.isEmpty()) {
+                List<Double> values = parseValues(valuesSpec);
+                for (int vi = 0; vi < values.size(); vi++) {
+                    Double val = values.get(vi);
+                    if (val != null) {
+                        samples.add(new FloatSample(vi * stepMs, val));
+                    }
+                }
+            }
+
+            // Parse histogram values if present
+            if (hasHistograms && histSpec != null) {
+                List<HistogramSample> histSamples = HistogramParser.parseLoadValues(histSpec, stepMs);
+                // If we already have float samples, histogram samples start after them
+                long histOffset = samples.isEmpty() ? 0 : (samples.getLast().getTimestamp() + stepMs);
+                for (HistogramSample hs : histSamples) {
+                    samples.add(
+                        new HistogramSample(
+                            hs.getTimestamp() + histOffset,
+                            hs.getSchema(),
+                            hs.getSum(),
+                            hs.getCount(),
+                            hs.getZeroCount(),
+                            hs.getZeroThreshold(),
+                            hs.getPositiveSpans(),
+                            hs.getPositiveBuckets(),
+                            hs.getNegativeSpans(),
+                            hs.getNegativeBuckets(),
+                            hs.getCustomValues(),
+                            hs.getCounterResetHint()
+                        )
+                    );
                 }
             }
 
             Labels byteLabels = ByteLabels.fromMap(labels);
             if (!samples.isEmpty()) {
-                long minTs = samples.getFirst().getTimestamp();
-                long maxTs = samples.getLast().getTimestamp();
-                TimeSeries ts = new TimeSeries(samples, byteLabels, minTs, maxTs, stepMs, null);
-                seriesStore.computeIfAbsent(metricName != null ? metricName : "", k -> new ArrayList<>()).add(ts);
-            } else if (hadHistograms) {
-                // Histogram-only series: create an empty-ish entry so absent() etc. see it exists
-                // Use a single stale marker sample at t=0 so it exists but doesn't contribute to aggregations
-                List<Sample> placeholder = List.of(new FloatSample(0, STALE_NAN));
-                TimeSeries ts = new TimeSeries(new ArrayList<>(placeholder), byteLabels, 0, 0, stepMs, null);
-                seriesStore.computeIfAbsent(metricName != null ? metricName : "", k -> new ArrayList<>()).add(ts);
+                String key = metricName != null ? metricName : "";
+                List<TimeSeries> existingList = seriesStore.computeIfAbsent(key, k -> new ArrayList<>());
+
+                // Check if a series with the same labels already exists — merge samples
+                TimeSeries existing = null;
+                int existingIdx = -1;
+                for (int ei = 0; ei < existingList.size(); ei++) {
+                    if (existingList.get(ei).getLabels().toMapView().equals(labels)) {
+                        existing = existingList.get(ei);
+                        existingIdx = ei;
+                        break;
+                    }
+                }
+
+                if (existing != null) {
+                    // Merge: combine samples from both, replacing stale markers
+                    List<Sample> merged = new ArrayList<>(existing.getSamples().toList());
+                    for (Sample newSample : samples) {
+                        boolean replaced = false;
+                        for (int mi = 0; mi < merged.size(); mi++) {
+                            if (merged.get(mi).getTimestamp() == newSample.getTimestamp()) {
+                                merged.set(mi, newSample);
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced) {
+                            merged.add(newSample);
+                        }
+                    }
+                    merged.sort((a, b) -> Long.compare(a.getTimestamp(), b.getTimestamp()));
+                    long minTs = merged.getFirst().getTimestamp();
+                    long maxTs = merged.getLast().getTimestamp();
+                    existingList.set(existingIdx, new TimeSeries(merged, byteLabels, minTs, maxTs, stepMs, null));
+                } else {
+                    long minTs = samples.getFirst().getTimestamp();
+                    long maxTs = samples.getLast().getTimestamp();
+                    existingList.add(new TimeSeries(samples, byteLabels, minTs, maxTs, stepMs, null));
+                }
             }
 
             i++;
         }
         return i;
+    }
+
+    /**
+     * Convert classic histogram _bucket series into native custom bucket histogram (NHCB) series.
+     * Groups _bucket series by base metric name and non-le labels, then creates HistogramSample series.
+     */
+    private void convertClassicToNhcb(long stepMs) {
+        // Find all _bucket series and group by base metric + non-le labels
+        Map<String, List<TimeSeries>> bucketGroups = new LinkedHashMap<>();
+        Map<String, Map<String, String>> groupBaseLabels = new LinkedHashMap<>();
+
+        for (Map.Entry<String, List<TimeSeries>> entry : seriesStore.entrySet()) {
+            String metricKey = entry.getKey();
+            if (!metricKey.endsWith("_bucket")) continue;
+
+            for (TimeSeries ts : entry.getValue()) {
+                Map<String, String> labels = new LinkedHashMap<>(ts.getLabels().toMapView());
+                String le = labels.get("le");
+                if (le == null) continue;
+
+                // Build group key: base metric + labels without le and __name__
+                String baseMetric = metricKey.substring(0, metricKey.length() - "_bucket".length());
+                Map<String, String> nonLeLabels = new LinkedHashMap<>(labels);
+                nonLeLabels.remove("le");
+                nonLeLabels.remove("__name__");
+                String groupKey = baseMetric + nonLeLabels;
+
+                bucketGroups.computeIfAbsent(groupKey, k -> new ArrayList<>()).add(ts);
+                groupBaseLabels.putIfAbsent(groupKey, nonLeLabels);
+            }
+        }
+
+        // For each group, create a native histogram series
+        for (Map.Entry<String, List<TimeSeries>> group : bucketGroups.entrySet()) {
+            String groupKey = group.getKey();
+            List<TimeSeries> bucketSeries = group.getValue();
+            Map<String, String> baseLabels = groupBaseLabels.get(groupKey);
+
+            // Extract base metric name from group key
+            String baseMetric = groupKey.substring(0, groupKey.indexOf('{') >= 0 ? groupKey.indexOf('{') : groupKey.length());
+            // Actually extract from the first series __name__ minus _bucket
+            String firstName = bucketSeries.getFirst().getLabels().toMapView().get("__name__");
+            if (firstName != null && firstName.endsWith("_bucket")) {
+                baseMetric = firstName.substring(0, firstName.length() - "_bucket".length());
+            }
+
+            // Sort bucket series by le value
+            bucketSeries.sort((a, b) -> {
+                double leA = parseLe(a.getLabels().toMapView().get("le"));
+                double leB = parseLe(b.getLabels().toMapView().get("le"));
+                return Double.compare(leA, leB);
+            });
+
+            // Extract le boundaries (excluding +Inf)
+            List<Double> boundaries = new ArrayList<>();
+            for (TimeSeries ts : bucketSeries) {
+                double le = parseLe(ts.getLabels().toMapView().get("le"));
+                if (!Double.isInfinite(le)) {
+                    boundaries.add(le);
+                }
+            }
+
+            // Get the set of timestamps from any bucket series
+            List<Long> timestamps = new ArrayList<>();
+            for (Sample s : bucketSeries.getFirst().getSamples()) {
+                timestamps.add(s.getTimestamp());
+            }
+
+            // For each timestamp, build a HistogramSample
+            List<Sample> histSamples = new ArrayList<>();
+            for (long ts : timestamps) {
+                // Get cumulative counts at this timestamp for each le
+                List<Double> cumulativeCounts = new ArrayList<>();
+                for (TimeSeries bs : bucketSeries) {
+                    double val = getSampleValueAtTs(bs, ts);
+                    cumulativeCounts.add(val);
+                }
+
+                // Convert cumulative to per-bucket counts
+                double[] buckets = new double[cumulativeCounts.size()];
+                double prevCount = 0;
+                for (int bi = 0; bi < cumulativeCounts.size(); bi++) {
+                    buckets[bi] = cumulativeCounts.get(bi) - prevCount;
+                    prevCount = cumulativeCounts.get(bi);
+                }
+
+                // Total count from +Inf bucket
+                double totalCount = cumulativeCounts.getLast();
+                double[] customValues = boundaries.stream().mapToDouble(Double::doubleValue).toArray();
+
+                // Build spans: one span covering all buckets
+                HistogramSample.Span[] spans = buckets.length > 0
+                    ? new HistogramSample.Span[] { new HistogramSample.Span(0, buckets.length) }
+                    : new HistogramSample.Span[0];
+
+                histSamples.add(
+                    new HistogramSample(
+                        ts,
+                        HistogramSample.SCHEMA_CUSTOM_BUCKETS,
+                        0,  // sum is not available from bucket data
+                        totalCount,
+                        0,
+                        0,  // no zero bucket
+                        spans,
+                        buckets,
+                        new HistogramSample.Span[0],
+                        new double[0],
+                        customValues,
+                        HistogramSample.CounterResetHint.UNKNOWN
+                    )
+                );
+            }
+
+            if (!histSamples.isEmpty()) {
+                Map<String, String> histLabels = new LinkedHashMap<>(baseLabels);
+                histLabels.put("__name__", baseMetric);
+                Labels byteLabels = ByteLabels.fromMap(histLabels);
+                long minTs = histSamples.getFirst().getTimestamp();
+                long maxTs = histSamples.getLast().getTimestamp();
+                List<TimeSeries> targetList = seriesStore.computeIfAbsent(baseMetric, k -> new ArrayList<>());
+                targetList.add(new TimeSeries(histSamples, byteLabels, minTs, maxTs, stepMs, null));
+            }
+        }
+    }
+
+    private static double parseLe(String le) {
+        if (le == null || le.equals("+Inf")) return Double.POSITIVE_INFINITY;
+        if (le.equals("-Inf")) return Double.NEGATIVE_INFINITY;
+        return Double.parseDouble(le);
+    }
+
+    private static double getSampleValueAtTs(TimeSeries ts, long timestamp) {
+        for (Sample s : ts.getSamples()) {
+            if (s.getTimestamp() == timestamp) return s.getValue();
+        }
+        return 0;
     }
 
     private int findValuesStart(String line) {
@@ -442,12 +651,39 @@ public class PrometheusTestRunner {
                 return new TestCaseResult(Status.FAIL, "no matching series for expected labels: " + exp.labelsString);
             }
 
-            double actualVal = getLatestValue(matched);
-            if (!valuesMatch(actualVal, exp.value)) {
-                return new TestCaseResult(
-                    Status.FAIL,
-                    String.format("value mismatch for %s: expected %s got %s", exp.labelsString, formatVal(exp.value), formatVal(actualVal))
-                );
+            if (exp.isHistogram()) {
+                // Compare histogram values
+                Sample latestSample = getLatestSample(matched);
+                if (!(latestSample instanceof HistogramSample actualHist)) {
+                    return new TestCaseResult(
+                        Status.FAIL,
+                        String.format("expected histogram for %s but got float %s", exp.labelsString, formatVal(getLatestValue(matched)))
+                    );
+                }
+                if (!histogramsMatch(actualHist, exp.histogram)) {
+                    return new TestCaseResult(
+                        Status.FAIL,
+                        String.format(
+                            "histogram mismatch for %s: expected %s got %s",
+                            exp.labelsString,
+                            exp.histogram.toPromString(),
+                            actualHist.toPromString()
+                        )
+                    );
+                }
+            } else {
+                double actualVal = getLatestValue(matched);
+                if (!valuesMatch(actualVal, exp.value)) {
+                    return new TestCaseResult(
+                        Status.FAIL,
+                        String.format(
+                            "value mismatch for %s: expected %s got %s",
+                            exp.labelsString,
+                            formatVal(exp.value),
+                            formatVal(actualVal)
+                        )
+                    );
+                }
             }
 
             remaining.remove(matched);
@@ -495,9 +731,44 @@ public class PrometheusTestRunner {
         return ts.getSamples().getValue(ts.getSamples().size() - 1);
     }
 
+    private Sample getLatestSample(TimeSeries ts) {
+        if (ts.getSamples().size() == 0) return null;
+        List<Sample> list = ts.getSamples().toList();
+        return list.getLast();
+    }
+
+    private boolean histogramsMatch(HistogramSample actual, HistogramSample expected) {
+        // Compare key histogram properties with tolerance
+        if (!valuesMatch(actual.getCount(), expected.getCount())) return false;
+        if (!valuesMatch(actual.getSum(), expected.getSum())) return false;
+        if (!valuesMatch(actual.getZeroCount(), expected.getZeroCount())) return false;
+        if (actual.getSchema() != expected.getSchema()) return false;
+        if (!bucketsMatch(actual.getPositiveBuckets(), expected.getPositiveBuckets())) return false;
+        if (!bucketsMatch(actual.getNegativeBuckets(), expected.getNegativeBuckets())) return false;
+        return true;
+    }
+
+    private boolean bucketsMatch(double[] actual, double[] expected) {
+        if (actual.length != expected.length) return false;
+        for (int i = 0; i < actual.length; i++) {
+            if (!valuesMatch(actual[i], expected[i])) return false;
+        }
+        return true;
+    }
+
     // ==================== Expected result parsing ====================
 
-    private record ExpectedResult(String labelsString, Map<String, String> labels, double value) {
+    /**
+     * Expected result for a test case. Either a scalar value or a histogram.
+     */
+    private record ExpectedResult(String labelsString, Map<String, String> labels, double value, HistogramSample histogram) {
+        ExpectedResult(String labelsString, Map<String, String> labels, double value) {
+            this(labelsString, labels, value, null);
+        }
+
+        boolean isHistogram() {
+            return histogram != null;
+        }
     }
 
     private ExpectedResult parseExpectedResult(String line) {
@@ -552,6 +823,15 @@ public class PrometheusTestRunner {
         }
 
         if (valueStr.isEmpty()) return null;
+
+        // Check if value is a histogram (starts with {{)
+        if (valueStr.startsWith("{{")) {
+            HistogramSample hist = HistogramParser.parse(HistogramParser.extractHistogramSpec(valueStr), 0);
+            if (hist != null) {
+                return new ExpectedResult(labelsStr, labels, Double.NaN, hist);
+            }
+            return null;
+        }
 
         valueStr = valueStr.split("\\s+")[0];
 

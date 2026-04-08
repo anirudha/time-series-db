@@ -14,8 +14,6 @@ package org.opensearch.tsdb.core.model;
 public enum ValueType {
     /** 64-bit floating-point values (double precision) */
     FLOAT64,
-    /** Histogram data */
-    // TODO: HISTOGRAM,
-    /** 64-bit floating-point histogram data */
-    // TODO: FLOAT64_HISTOGRAM,
+    /** Native histogram data */
+    HISTOGRAM,
 }

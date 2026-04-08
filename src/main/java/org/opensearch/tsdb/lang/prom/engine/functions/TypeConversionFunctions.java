@@ -9,10 +9,12 @@ package org.opensearch.tsdb.lang.prom.engine.functions;
 
 import org.opensearch.tsdb.core.model.ByteLabels;
 import org.opensearch.tsdb.core.model.FloatSample;
+import org.opensearch.tsdb.core.model.HistogramSample;
 import org.opensearch.tsdb.core.model.Sample;
 import org.opensearch.tsdb.core.model.SampleList;
 import org.opensearch.tsdb.lang.prom.common.FunctionType;
 import org.opensearch.tsdb.lang.prom.engine.EvalParams;
+import org.opensearch.tsdb.lang.prom.engine.PromQLEngine;
 import org.opensearch.tsdb.lang.prom.engine.PromQLResult;
 import org.opensearch.tsdb.lang.prom.promql.plan.nodes.PromPlanNode;
 import org.opensearch.tsdb.query.aggregator.TimeSeries;
@@ -42,12 +44,33 @@ public class TypeConversionFunctions {
     private static PromQLResult scalar(List<PromQLResult> children, List<PromPlanNode> childNodes, EvalParams params) {
         if (children.isEmpty()) return PromQLResult.scalar(Double.NaN, params.startMs());
         List<TimeSeries> series = children.getFirst().getSeries();
-        if (series.size() != 1) return PromQLResult.scalar(Double.NaN, params.startMs());
 
-        TimeSeries ts = series.getFirst();
+        // Filter out histogram-only series
+        List<TimeSeries> floatSeries = new ArrayList<>();
+        for (TimeSeries ts : series) {
+            boolean hasFloat = false;
+            for (Sample s : ts.getSamples().toList()) {
+                if (!(s instanceof HistogramSample)) {
+                    hasFloat = true;
+                    break;
+                }
+            }
+            if (hasFloat) floatSeries.add(ts);
+        }
+
+        if (floatSeries.size() != 1) return PromQLResult.scalar(Double.NaN, params.startMs());
+
+        TimeSeries ts = floatSeries.getFirst();
         SampleList samples = ts.getSamples();
         if (samples.size() == 0) return PromQLResult.scalar(Double.NaN, params.startMs());
-        return PromQLResult.scalar(samples.getValue(samples.size() - 1), params.startMs());
+        // Get last float sample value
+        List<Sample> list = samples.toList();
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (!(list.get(i) instanceof HistogramSample)) {
+                return PromQLResult.scalar(list.get(i).getValue(), params.startMs());
+            }
+        }
+        return PromQLResult.scalar(Double.NaN, params.startMs());
     }
 
     /**
@@ -81,6 +104,7 @@ public class TypeConversionFunctions {
 
     /**
      * histogram_quantile() calculates the phi-quantile from histogram buckets.
+     * Supports both classic bucket histograms (with "le" label) and native histograms.
      */
     private static PromQLResult histogramQuantile(List<PromQLResult> children, List<PromPlanNode> childNodes, EvalParams params) {
         if (children.size() < 2) {
@@ -91,6 +115,23 @@ public class TypeConversionFunctions {
         List<TimeSeries> buckets = children.get(1).getSeries();
 
         if (buckets.isEmpty()) return PromQLResult.empty();
+
+        // Check if input contains native histograms
+        boolean hasNativeHistograms = false;
+        for (TimeSeries ts : buckets) {
+            List<Sample> list = ts.getSamples().toList();
+            for (Sample s : list) {
+                if (s instanceof HistogramSample) {
+                    hasNativeHistograms = true;
+                    break;
+                }
+            }
+            if (hasNativeHistograms) break;
+        }
+
+        if (hasNativeHistograms) {
+            return nativeHistogramQuantile(phi, buckets, params);
+        }
 
         // Group buckets by labels excluding "le"
         Map<String, List<TimeSeries>> groups = new TreeMap<>();
@@ -175,6 +216,35 @@ public class TypeConversionFunctions {
             }
             if (!newSamples.isEmpty()) {
                 result.add(new TimeSeries(newSamples, ts.getLabels(), params.startMs(), params.endMs(), params.stepMs(), ts.getAlias()));
+            }
+        }
+
+        return PromQLResult.vector(result);
+    }
+
+    /**
+     * histogram_quantile for native histograms.
+     */
+    private static PromQLResult nativeHistogramQuantile(double phi, List<TimeSeries> input, EvalParams params) {
+        long[] evalTimestamps = params.evalTimestamps();
+        List<TimeSeries> result = new ArrayList<>();
+
+        for (TimeSeries ts : input) {
+            List<Sample> resultSamples = new ArrayList<>();
+            for (long evalTime : evalTimestamps) {
+                HistogramSample hs = PromQLEngine.getHistogramSampleAt(ts, evalTime);
+                if (hs == null) continue;
+                double val = HistogramFunctions.computeQuantile(phi, hs);
+                resultSamples.add(new FloatSample(evalTime, val));
+            }
+
+            if (!resultSamples.isEmpty()) {
+                Map<String, String> outLabels = new TreeMap<>(ts.getLabels().toMapView());
+                outLabels.remove("__name__");
+                outLabels.remove("le");
+                result.add(
+                    new TimeSeries(resultSamples, ByteLabels.fromMap(outLabels), params.startMs(), params.endMs(), params.stepMs(), null)
+                );
             }
         }
 
